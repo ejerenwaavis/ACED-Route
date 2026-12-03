@@ -1,16 +1,19 @@
 import { AcedRouting } from 'aced-routing';
 import { Network } from '@capacitor/network';
 import { getLanguage } from '../utils/i18n';
-import { decodePolyline6 } from '../utils/geoUtils';
+import { decodePolyline6, computeStopSignature } from '../utils/geoUtils';
 import { api } from './api';
 import { diagnosticLogger } from './diagnosticLogger';
 
 const VALHALLA_DIRECT_URL = 'https://valhalla1.openstreetmap.de/route';
+const OSRM_DIRECT_BASE = 'https://router.project-osrm.org/route/v1/driving';
 
 const ACTIVE_REGION_KEY = 'aced_active_region';
 const DB_NAME = 'aced_routing_db';
 const DB_VERSION = 2;
 const STORE_NAME = 'geometry_cache';
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function openRouteDB() {
   return new Promise((resolve) => {
@@ -83,112 +86,308 @@ function haversineMeters(lat1, lon1, lat2, lon2) {
   return R * c;
 }
 
-const VALHALLA_MAX_CHUNK_LOCATIONS = 10;
-
 /**
- * Solves multi-waypoint stop sequence via direct Valhalla API.
- * Respects public OSM Valhalla demo server limit (max 10 locations per request)
- * by chunking with 1 overlapping waypoint and executing in parallel.
+ * Collapses consecutive duplicate stop coordinates (e.g. multiple packages at the same apartment/suite)
+ * so Valhalla/OSRM never receive zero-length legs or waste chunk slots.
  */
-export async function fetchValhallaDirectRoute(coords) {
-  if (!Array.isArray(coords) || coords.length < 2) return null;
-
-  if (coords.length <= VALHALLA_MAX_CHUNK_LOCATIONS) {
-    const locations = coords.map(pt => ({ lon: Number(pt[0]), lat: Number(pt[1]), type: 'break' }));
-    const res = await fetch(VALHALLA_DIRECT_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        locations,
-        costing: 'auto',
-        directions_options: { units: 'kilometers', language: 'en-US' }
-      })
-    });
-    if (!res.ok) return null;
-    const data = await res.json();
-    if (!data?.trip?.legs) return null;
-    const allCoords = [];
-    for (let i = 0; i < data.trip.legs.length; i++) {
-      const leg = data.trip.legs[i];
-      const legCoords = decodePolyline6(leg.shape);
-      for (let j = 0; j < legCoords.length; j++) {
-        if (i > 0 && j === 0) continue;
-        allCoords.push(legCoords[j]);
-      }
+function dedupeConsecutiveCoords(coords) {
+  if (!Array.isArray(coords) || coords.length === 0) return [];
+  const out = [[Number(coords[0][0]), Number(coords[0][1])]];
+  for (let i = 1; i < coords.length; i++) {
+    const lng = Number(coords[i][0]);
+    const lat = Number(coords[i][1]);
+    const prev = out[out.length - 1];
+    if (Math.abs(lng - prev[0]) > 1e-5 || Math.abs(lat - prev[1]) > 1e-5) {
+      out.push([lng, lat]);
     }
-    return {
-      coordinates: allCoords,
-      distanceMeters: Math.round((data.trip.summary?.length || 0) * 1000),
-      durationSeconds: Math.round(data.trip.summary?.time || 0)
-    };
   }
+  return out;
+}
 
-  // Chunking for > 10 locations
-  const chunks = [];
-  for (let i = 0; i < coords.length - 1; i += (VALHALLA_MAX_CHUNK_LOCATIONS - 1)) {
-    const slice = coords.slice(i, Math.min(coords.length, i + VALHALLA_MAX_CHUNK_LOCATIONS));
-    if (slice.length >= 2) chunks.push({ chunkIdx: chunks.length, slice });
-  }
+const VALHALLA_MAX_CHUNK_LOCATIONS = 10;
+const VALHALLA_CHUNK_PAUSE_MS = 350;
+const OSRM_MAX_COORDS_PER_REQ = 80;
 
-  const chunkResults = await Promise.all(
-    chunks.map(async ({ chunkIdx, slice }) => {
-      try {
-        const locations = slice.map(pt => ({ lon: Number(pt[0]), lat: Number(pt[1]), type: 'break' }));
-        const res = await fetch(VALHALLA_DIRECT_URL, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            locations,
-            costing: 'auto',
-            directions_options: { units: 'kilometers', language: 'en-US' }
-          })
-        });
-        if (!res.ok) return null;
-        const data = await res.json();
-        if (!data?.trip?.legs) return null;
-        const chunkCoords = [];
-        for (let i = 0; i < data.trip.legs.length; i++) {
-          const leg = data.trip.legs[i];
-          const legCoords = decodePolyline6(leg.shape);
-          for (let j = 0; j < legCoords.length; j++) {
-            if (i > 0 && j === 0) continue;
-            chunkCoords.push(legCoords[j]);
-          }
-        }
-        return {
-          chunkIdx,
-          coordinates: chunkCoords,
-          distanceMeters: Math.round((data.trip.summary?.length || 0) * 1000),
-          durationSeconds: Math.round(data.trip.summary?.time || 0)
-        };
-      } catch {
-        return null;
+async function postValhallaWithRetry(locations, { maxRetries = 2, timeoutMs = 8000 } = {}) {
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(VALHALLA_DIRECT_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          locations,
+          costing: 'auto',
+          directions_options: { units: 'kilometers', language: 'en-US' }
+        }),
+        signal: controller.signal
+      });
+      clearTimeout(timeout);
+      if (res.ok) {
+        return await res.json();
       }
-    })
-  );
+      const retryable = res.status === 429 || res.status >= 500;
+      if (!retryable || attempt === maxRetries) return null;
+      const retryAfterSec = Number(res.headers.get('retry-after'));
+      const backoffMs = !Number.isNaN(retryAfterSec) && retryAfterSec > 0
+        ? Math.min(retryAfterSec * 1000, 4000)
+        : 700 * Math.pow(2, attempt);
+      await sleep(backoffMs);
+    } catch {
+      clearTimeout(timeout);
+      if (attempt === maxRetries) return null;
+      await sleep(700 * Math.pow(2, attempt));
+    }
+  }
+  return null;
+}
 
-  if (chunkResults.some(r => !r || !r.coordinates.length)) return null;
+function formatOsrmInstruction(step) {
+  const man = step?.maneuver || {};
+  const type = man.type || 'continue';
+  const mod = man.modifier ? man.modifier.replace(/_/g, ' ') : '';
+  const street = step?.name ? ` onto ${step.name}` : '';
 
-  chunkResults.sort((a, b) => a.chunkIdx - b.chunkIdx);
+  if (type === 'depart') return `Head ${mod || 'forward'}${street}`.trim();
+  if (type === 'arrive') return 'Arrive at destination';
+  if (type === 'turn') return `Turn ${mod || 'ahead'}${street}`.trim();
+  if (type === 'roundabout' || type === 'rotary') return `Enter roundabout${street}`.trim();
+  if (type === 'merge') return `Merge ${mod}${street}`.replace(/\s+/g, ' ').trim();
+  if (type === 'on ramp' || type === 'off ramp') return `Take ramp ${mod}${street}`.replace(/\s+/g, ' ').trim();
+  if (type === 'fork') return `Keep ${mod || 'ahead'} at fork${street}`.trim();
+  if (type === 'new name' || type === 'continue') return `Continue${street}`.trim();
+  return `${type.charAt(0).toUpperCase() + type.slice(1)} ${mod}${street}`.replace(/\s+/g, ' ').trim();
+}
+
+function mapOsrmManeuverType(step) {
+  const type = step?.maneuver?.type || '';
+  const mod = step?.maneuver?.modifier || '';
+  if (type === 'arrive') return 4;
+  if (mod.includes('sharp left')) return 14;
+  if (mod.includes('slight left')) return 16;
+  if (mod.includes('left')) return 15;
+  if (mod.includes('sharp right')) return 11;
+  if (mod.includes('slight right')) return 9;
+  if (mod.includes('right')) return 10;
+  if (mod.includes('uturn')) return 12;
+  return 1;
+}
+
+async function fetchOsrmSingleBatch(coords, { includeSteps = false, maxRetries = 1, timeoutMs = 10000 } = {}) {
+  const coordStr = coords.map((pt) => `${Number(pt[0]).toFixed(6)},${Number(pt[1]).toFixed(6)}`).join(';');
+  const url = `${OSRM_DIRECT_BASE}/${coordStr}?overview=full&geometries=geojson&steps=${includeSteps ? 'true' : 'false'}`;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { signal: controller.signal });
+      clearTimeout(timeout);
+      if (res.ok) {
+        const data = await res.json();
+        const route = data?.routes?.[0];
+        if (data?.code === 'Ok' && route?.geometry?.coordinates?.length >= 2) {
+          const instructions = [];
+          if (includeSteps && Array.isArray(route.legs)) {
+            for (const leg of route.legs) {
+              for (const step of leg.steps || []) {
+                instructions.push({
+                  instruction: formatOsrmInstruction(step),
+                  streetNames: step.name ? [step.name] : [],
+                  distanceMeters: Math.round(step.distance || 0),
+                  timeSeconds: Math.round(step.duration || 0),
+                  type: mapOsrmManeuverType(step)
+                });
+              }
+            }
+          }
+          return {
+            coordinates: route.geometry.coordinates,
+            distanceMeters: Math.round(route.distance || 0),
+            durationSeconds: Math.round(route.duration || 0),
+            instructions
+          };
+        }
+      }
+      const retryable = res.status === 429 || res.status >= 500;
+      if (!retryable || attempt === maxRetries) return null;
+      await sleep(700 * Math.pow(2, attempt));
+    } catch {
+      clearTimeout(timeout);
+      if (attempt === maxRetries) return null;
+      await sleep(700 * Math.pow(2, attempt));
+    }
+  }
+  return null;
+}
+
+export async function fetchOsrmDirectRoute(coords, { includeSteps = false } = {}) {
+  if (!Array.isArray(coords) || coords.length < 2) return null;
+  if (coords.length <= OSRM_MAX_COORDS_PER_REQ) {
+    return fetchOsrmSingleBatch(coords, { includeSteps });
+  }
+
   const combinedCoords = [];
   let totalDist = 0;
   let totalTime = 0;
+  const combinedInstructions = [];
 
-  for (let c = 0; c < chunkResults.length; c++) {
-    const chunk = chunkResults[c];
-    totalDist += chunk.distanceMeters;
-    totalTime += chunk.durationSeconds;
-    for (let j = 0; j < chunk.coordinates.length; j++) {
-      if (c > 0 && j === 0) continue;
-      combinedCoords.push(chunk.coordinates[j]);
+  for (let i = 0; i < coords.length - 1; i += (OSRM_MAX_COORDS_PER_REQ - 1)) {
+    if (i > 0) await sleep(300);
+    const slice = coords.slice(i, Math.min(coords.length, i + OSRM_MAX_COORDS_PER_REQ));
+    if (slice.length < 2) continue;
+    const part = await fetchOsrmSingleBatch(slice, { includeSteps });
+    if (!part || !part.coordinates?.length) return null;
+
+    totalDist += part.distanceMeters;
+    totalTime += part.durationSeconds;
+    if (includeSteps && part.instructions?.length) {
+      combinedInstructions.push(...part.instructions);
+    }
+    for (let j = 0; j < part.coordinates.length; j++) {
+      if (i > 0 && j === 0) continue;
+      combinedCoords.push(part.coordinates[j]);
     }
   }
 
-  return {
-    coordinates: combinedCoords,
-    distanceMeters: totalDist,
-    durationSeconds: totalTime
-  };
+  return combinedCoords.length >= 2
+    ? {
+        coordinates: combinedCoords,
+        distanceMeters: totalDist,
+        durationSeconds: totalTime,
+        instructions: combinedInstructions
+      }
+    : null;
+}
+
+/**
+ * Solves multi-waypoint stop sequence via paced direct Valhalla API + OSRM fallback.
+ * Respects public OSM Valhalla demo server limit (max 10 locations per request)
+ * using a sequential paced queue (350ms pause, 2 retries w/ backoff) + per-chunk & full OSRM rescue.
+ */
+export async function fetchValhallaDirectRoute(coords) {
+  if (!Array.isArray(coords) || coords.length < 2) return null;
+  const deduped = dedupeConsecutiveCoords(coords);
+  if (deduped.length < 2) {
+    return {
+      coordinates: [coords[0], coords[coords.length - 1]],
+      distanceMeters: 0,
+      durationSeconds: 0,
+      provider: 'trivial'
+    };
+  }
+
+  if (deduped.length <= VALHALLA_MAX_CHUNK_LOCATIONS) {
+    const locations = deduped.map((pt) => ({ lon: Number(pt[0]), lat: Number(pt[1]), type: 'break' }));
+    const data = await postValhallaWithRetry(locations, { maxRetries: 2, timeoutMs: 8000 });
+    if (data?.trip?.legs?.length) {
+      const allCoords = [];
+      for (let i = 0; i < data.trip.legs.length; i++) {
+        const legCoords = decodePolyline6(data.trip.legs[i].shape);
+        for (let j = 0; j < legCoords.length; j++) {
+          if (i > 0 && j === 0) continue;
+          allCoords.push(legCoords[j]);
+        }
+      }
+      if (allCoords.length >= 2) {
+        return {
+          coordinates: allCoords,
+          distanceMeters: Math.round((data.trip.summary?.length || 0) * 1000),
+          durationSeconds: Math.round(data.trip.summary?.time || 0),
+          provider: 'valhalla'
+        };
+      }
+    }
+
+    const osrmSingle = await fetchOsrmDirectRoute(deduped, { includeSteps: false });
+    if (osrmSingle?.coordinates?.length >= 2) {
+      return { ...osrmSingle, provider: 'osrm' };
+    }
+    return null;
+  }
+
+  // Paced sequential chunking for > 10 locations (never unthrottled Promise.all)
+  const chunks = [];
+  for (let i = 0; i < deduped.length - 1; i += (VALHALLA_MAX_CHUNK_LOCATIONS - 1)) {
+    const slice = deduped.slice(i, Math.min(deduped.length, i + VALHALLA_MAX_CHUNK_LOCATIONS));
+    if (slice.length >= 2) chunks.push(slice);
+  }
+
+  const combinedCoords = [];
+  let totalDist = 0;
+  let totalTime = 0;
+  let allChunksOk = true;
+  let usedOsrmRescue = false;
+
+  for (let c = 0; c < chunks.length; c++) {
+    if (c > 0) {
+      await sleep(VALHALLA_CHUNK_PAUSE_MS);
+    }
+    const slice = chunks[c];
+    const locations = slice.map((pt) => ({ lon: Number(pt[0]), lat: Number(pt[1]), type: 'break' }));
+    const data = await postValhallaWithRetry(locations, { maxRetries: 2, timeoutMs: 8000 });
+
+    let chunkCoords = null;
+    let chunkDist = 0;
+    let chunkDur = 0;
+
+    if (data?.trip?.legs?.length) {
+      const pts = [];
+      for (let i = 0; i < data.trip.legs.length; i++) {
+        const legCoords = decodePolyline6(data.trip.legs[i].shape);
+        for (let j = 0; j < legCoords.length; j++) {
+          if (i > 0 && j === 0) continue;
+          pts.push(legCoords[j]);
+        }
+      }
+      if (pts.length >= 2) {
+        chunkCoords = pts;
+        chunkDist = Math.round((data.trip.summary?.length || 0) * 1000);
+        chunkDur = Math.round(data.trip.summary?.time || 0);
+      }
+    }
+
+    if (!chunkCoords) {
+      // Per-chunk OSRM rescue so one rate-limited Valhalla chunk never discards the whole sequence
+      const osrmChunk = await fetchOsrmDirectRoute(slice, { includeSteps: false });
+      if (osrmChunk?.coordinates?.length >= 2) {
+        chunkCoords = osrmChunk.coordinates;
+        chunkDist = osrmChunk.distanceMeters;
+        chunkDur = osrmChunk.durationSeconds;
+        usedOsrmRescue = true;
+      }
+    }
+
+    if (!chunkCoords || chunkCoords.length < 2) {
+      allChunksOk = false;
+      break;
+    }
+
+    totalDist += chunkDist;
+    totalTime += chunkDur;
+    for (let j = 0; j < chunkCoords.length; j++) {
+      if (c > 0 && j === 0) continue;
+      combinedCoords.push(chunkCoords[j]);
+    }
+  }
+
+  if (allChunksOk && combinedCoords.length >= 2) {
+    return {
+      coordinates: combinedCoords,
+      distanceMeters: totalDist,
+      durationSeconds: totalTime,
+      provider: usedOsrmRescue ? 'valhalla+osrm-hybrid' : 'valhalla-paced'
+    };
+  }
+
+  // Full-sequence OSRM fallback (solves 50+ stops in one request)
+  const osrmFull = await fetchOsrmDirectRoute(deduped, { includeSteps: false });
+  if (osrmFull?.coordinates?.length >= 2) {
+    return { ...osrmFull, provider: 'osrm' };
+  }
+
+  return null;
 }
 
 /**
@@ -263,9 +462,10 @@ export const routingService = {
 
   /**
    * Calculates active route leg (driver vehicle to target stop).
-   * 1. Calls Valhalla proxy on server.
-   * 2. On broad failure (offline, timeout, 500), checks IndexedDB geometry cache.
-   * 3. On cache miss under failure, returns [start, end] with isRoadSnapped: false (NO straight-line interpolation).
+   * 1. Calls server routing proxy (/api/route/active).
+   * 1b. Always runs direct Valhalla (w/ retry) -> OSRM fallback whenever Step 1 did not yield valid geometry.
+   * 2. On broad failure, checks IndexedDB geometry cache.
+   * 3. On cache miss under failure, returns [start, end] with isRoadSnapped: false.
    */
   async calculateRoute(start, end) {
     const startLL = toLngLatPair(start);
@@ -277,11 +477,11 @@ export const routingService = {
     const cacheKey = `act_${startLL[0].toFixed(4)},${startLL[1].toFixed(4)}_${endLL[0].toFixed(4)},${endLL[1].toFixed(4)}`;
     const startTime = Date.now();
 
-    // 1. Attempt Valhalla server call
+    // 1. Attempt Valhalla/OSRM server call
     try {
       const res = await api.calculateActiveRoute(startLL, endLL);
       const durationMs = Date.now() - startTime;
-      if (res && res.coordinates && res.coordinates.length > 0) {
+      if (res && Array.isArray(res.coordinates) && res.coordinates.length >= 2) {
         const payload = {
           coordinates: res.coordinates,
           distanceMeters: res.distanceMeters,
@@ -309,67 +509,83 @@ export const routingService = {
         endpoint: '/api/route/active',
         status,
         level: 'warn',
-        summary: `❌ /api/route/active failed: HTTP ${status} (${err.message || 'unknown'}) → attempting Valhalla direct`,
+        summary: `❌ /api/route/active failed: HTTP ${status} (${err.message || 'unknown'}) → attempting direct Valhalla/OSRM`,
         isRoadSnapped: false,
         cacheHit: false,
         durationMs,
         details: { error: err.message, status, start: startLL, end: endLL }
       });
-
-      // 1b. Direct Valhalla fallback (while production server is pending restart or offline bridge)
-      try {
-        const valhallaRes = await fetch(VALHALLA_DIRECT_URL, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            locations: [
-              { lon: Number(startLL[0]), lat: Number(startLL[1]), type: 'break' },
-              { lon: Number(endLL[0]), lat: Number(endLL[1]), type: 'break' }
-            ],
-            costing: 'auto',
-            directions_options: { units: 'kilometers', language: 'en-US' }
-          })
-        });
-        if (valhallaRes.ok) {
-          const vData = await valhallaRes.json();
-          if (vData?.trip?.legs?.[0]) {
-            const leg = vData.trip.legs[0];
-            const coordinates = decodePolyline6(leg.shape);
-            const distMeters = Math.round((vData.trip.summary?.length || 0) * 1000);
-            const durSeconds = Math.round(vData.trip.summary?.time || 0);
-            const instructions = (leg.maneuvers || []).map((m) => ({
-              instruction: m.instruction || 'Continue',
-              streetNames: m.street_names || [],
-              distanceMeters: Math.round((m.length || 0) * 1000),
-              timeSeconds: Math.round(m.time || 0),
-              type: m.type || 1
-            }));
-            const payload = {
-              coordinates,
-              distanceMeters: distMeters,
-              durationSeconds: durSeconds,
-              instructions,
-              isRoadSnapped: true
-            };
-            await setCachedGeometry(cacheKey, payload);
-            diagnosticLogger.logRoutingEvent({
-              endpoint: '/active (Valhalla Direct)',
-              status: 200,
-              level: 'success',
-              summary: `✅ Valhalla Direct /active: 200 (${coordinates.length} coords, ${distMeters}m) in ${Date.now() - startTime}ms`,
-              isRoadSnapped: true,
-              cacheHit: false,
-              durationMs: Date.now() - startTime
-            });
-            return payload;
-          }
-        }
-      } catch (_) {}
     }
+
+    // 1b. Direct Valhalla (w/ retry) -> OSRM fallback (runs whenever Step 1 threw OR returned empty coords)
+    try {
+      const vData = await postValhallaWithRetry(
+        [
+          { lon: Number(startLL[0]), lat: Number(startLL[1]), type: 'break' },
+          { lon: Number(endLL[0]), lat: Number(endLL[1]), type: 'break' }
+        ],
+        { maxRetries: 2, timeoutMs: 7500 }
+      );
+      if (vData?.trip?.legs?.[0]) {
+        const leg = vData.trip.legs[0];
+        const coordinates = decodePolyline6(leg.shape);
+        if (coordinates.length >= 2) {
+          const distMeters = Math.round((vData.trip.summary?.length || 0) * 1000);
+          const durSeconds = Math.round(vData.trip.summary?.time || 0);
+          const instructions = (leg.maneuvers || []).map((m) => ({
+            instruction: m.instruction || 'Continue',
+            streetNames: m.street_names || [],
+            distanceMeters: Math.round((m.length || 0) * 1000),
+            timeSeconds: Math.round(m.time || 0),
+            type: m.type || 1
+          }));
+          const payload = {
+            coordinates,
+            distanceMeters: distMeters,
+            durationSeconds: durSeconds,
+            instructions,
+            isRoadSnapped: true
+          };
+          await setCachedGeometry(cacheKey, payload);
+          diagnosticLogger.logRoutingEvent({
+            endpoint: '/active (Valhalla Direct)',
+            status: 200,
+            level: 'success',
+            summary: `✅ Valhalla Direct /active: 200 (${coordinates.length} coords, ${distMeters}m) in ${Date.now() - startTime}ms`,
+            isRoadSnapped: true,
+            cacheHit: false,
+            durationMs: Date.now() - startTime
+          });
+          return payload;
+        }
+      }
+
+      const osrmRes = await fetchOsrmDirectRoute([startLL, endLL], { includeSteps: true });
+      if (osrmRes?.coordinates?.length >= 2) {
+        const payload = {
+          coordinates: osrmRes.coordinates,
+          distanceMeters: osrmRes.distanceMeters,
+          durationSeconds: osrmRes.durationSeconds,
+          instructions: osrmRes.instructions || [],
+          isRoadSnapped: true
+        };
+        await setCachedGeometry(cacheKey, payload);
+        diagnosticLogger.logRoutingEvent({
+          endpoint: '/active (OSRM Direct)',
+          status: 200,
+          level: 'success',
+          summary: `✅ OSRM Direct /active: 200 (${osrmRes.coordinates.length} coords, ${osrmRes.distanceMeters}m) in ${Date.now() - startTime}ms`,
+          isRoadSnapped: true,
+          cacheHit: false,
+          durationMs: Date.now() - startTime
+        });
+        return payload;
+      }
+    } catch (_) {}
 
     // 2. Broad failure handling: Check IndexedDB cache
     const cached = await getCachedGeometry(cacheKey);
-    if (cached && cached.coordinates && cached.coordinates.length > 0) {
+    if (cached && cached.coordinates && cached.coordinates.length >= 2) {
       diagnosticLogger.logRoutingEvent({
         endpoint: '/api/route/active',
         status: 'CACHE',
@@ -411,12 +627,13 @@ export const routingService = {
   },
 
   /**
-   * Solves full manifest stop sequence in ONE continuous multi-waypoint Valhalla request.
-   * 1. Calls Valhalla proxy on server.
-   * 2. On failure, checks IndexedDB cache.
+   * Solves full manifest stop sequence in a continuous road-snapped path.
+   * 1. Calls server proxy (/api/route/sequence) with optional manifestId for MongoDB persistence.
+   * 1b. Always runs paced Valhalla Direct -> OSRM Direct fallback whenever Step 1 did not yield valid geometry.
+   * 2. On failure, checks IndexedDB cache (keyed by full 5-decimal stopSignature).
    * 3. On cache miss, returns raw stops with isRoadSnapped: false.
    */
-  async calculateSequenceRoute(stops) {
+  async calculateSequenceRoute(stops, manifestId = null) {
     if (!Array.isArray(stops) || stops.length < 2) {
       return { coordinates: [], isRoadSnapped: false };
     }
@@ -425,30 +642,32 @@ export const routingService = {
       return { coordinates: [], isRoadSnapped: false };
     }
 
-    const cacheKey = `seq_${validCoords.length}_` + validCoords.slice(0, 5).map(c => `${c[0].toFixed(3)},${c[1].toFixed(3)}`).join('_');
+    const stopSignature = computeStopSignature(validCoords);
+    const cacheKey = `seq_${stopSignature}`;
     const startTime = Date.now();
 
-    // 1. Attempt Valhalla multi-waypoint sequence solve
+    // 1. Attempt server multi-waypoint sequence solve (checks/persists MongoDB Manifest.routeGeometry)
     try {
-      const res = await api.calculateSequenceRoute(validCoords);
+      const res = await api.calculateSequenceRoute(validCoords, manifestId);
       const durationMs = Date.now() - startTime;
-      if (res && res.coordinates && res.coordinates.length > 0) {
+      if (res && Array.isArray(res.coordinates) && res.coordinates.length >= 2) {
         const payload = {
           coordinates: res.coordinates,
           distanceMeters: res.distanceMeters,
           durationSeconds: res.durationSeconds,
-          isRoadSnapped: true
+          isRoadSnapped: true,
+          cached: Boolean(res.cached)
         };
         await setCachedGeometry(cacheKey, payload);
         diagnosticLogger.logRoutingEvent({
           endpoint: '/api/route/sequence',
           status: 200,
           level: 'success',
-          summary: `✅ /api/route/sequence succeeded: HTTP 200 (${res.coordinates.length} coords, ${validCoords.length} stops) in ${durationMs}ms`,
+          summary: `✅ /api/route/sequence succeeded${res.cached ? ' [MongoDB cache]' : ''}: HTTP 200 (${res.coordinates.length} coords, ${validCoords.length} stops) in ${durationMs}ms`,
           isRoadSnapped: true,
-          cacheHit: false,
+          cacheHit: Boolean(res.cached),
           durationMs,
-          details: { coordsCount: res.coordinates.length, stopCount: validCoords.length }
+          details: { coordsCount: res.coordinates.length, stopCount: validCoords.length, cached: Boolean(res.cached) }
         });
         return payload;
       }
@@ -459,41 +678,41 @@ export const routingService = {
         endpoint: '/api/route/sequence',
         status,
         level: 'warn',
-        summary: `❌ /api/route/sequence failed: HTTP ${status} (${err.message || 'unknown'}) → checking cache`,
+        summary: `❌ /api/route/sequence failed: HTTP ${status} (${err.message || 'unknown'}) → attempting paced Valhalla/OSRM direct`,
         isRoadSnapped: false,
         cacheHit: false,
         durationMs,
         details: { error: err.message, status, stopCount: validCoords.length }
       });
-
-      // 1b. Direct Valhalla fallback (with parallel chunking for > 10 locations)
-      try {
-        const directResult = await fetchValhallaDirectRoute(validCoords);
-        if (directResult && directResult.coordinates && directResult.coordinates.length > 0) {
-          const payload = {
-            coordinates: directResult.coordinates,
-            distanceMeters: directResult.distanceMeters,
-            durationSeconds: directResult.durationSeconds,
-            isRoadSnapped: true
-          };
-          await setCachedGeometry(cacheKey, payload);
-          diagnosticLogger.logRoutingEvent({
-            endpoint: '/sequence (Valhalla Direct)',
-            status: 200,
-            level: 'success',
-            summary: `✅ Valhalla Direct /sequence: 200 (${directResult.coordinates.length} coords, ${validCoords.length} stops) in ${Date.now() - startTime}ms`,
-            isRoadSnapped: true,
-            cacheHit: false,
-            durationMs: Date.now() - startTime
-          });
-          return payload;
-        }
-      } catch (_) {}
     }
+
+    // 1b. Paced Direct Valhalla -> OSRM fallback (runs whenever Step 1 threw OR returned empty coords)
+    try {
+      const directResult = await fetchValhallaDirectRoute(validCoords);
+      if (directResult && Array.isArray(directResult.coordinates) && directResult.coordinates.length >= 2) {
+        const payload = {
+          coordinates: directResult.coordinates,
+          distanceMeters: directResult.distanceMeters,
+          durationSeconds: directResult.durationSeconds,
+          isRoadSnapped: true
+        };
+        await setCachedGeometry(cacheKey, payload);
+        diagnosticLogger.logRoutingEvent({
+          endpoint: `/sequence (${directResult.provider || 'Direct'})`,
+          status: 200,
+          level: 'success',
+          summary: `✅ Direct /sequence [${directResult.provider || 'valhalla'}]: 200 (${directResult.coordinates.length} coords, ${validCoords.length} stops) in ${Date.now() - startTime}ms`,
+          isRoadSnapped: true,
+          cacheHit: false,
+          durationMs: Date.now() - startTime
+        });
+        return payload;
+      }
+    } catch (_) {}
 
     // 2. Check IndexedDB cache
     const cached = await getCachedGeometry(cacheKey);
-    if (cached && cached.coordinates && cached.coordinates.length > 0) {
+    if (cached && cached.coordinates && cached.coordinates.length >= 2) {
       diagnosticLogger.logRoutingEvent({
         endpoint: '/api/route/sequence',
         status: 'CACHE',

@@ -155,6 +155,7 @@ router.patch('/:id/reorder', requireAuth, async (req, res) => {
 
     if (Array.isArray(stops)) {
       manifest.stops = stops;
+      manifest.routeGeometry = undefined;
     }
     if (manifest.status === 'uploaded') {
       manifest.status = 'sequenced';

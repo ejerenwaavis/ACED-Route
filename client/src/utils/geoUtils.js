@@ -66,6 +66,27 @@ export function getStopCoords(stop) {
 }
 
 /**
+ * Deterministic 64-bit hash signature of ordered [lng, lat] stops rounded to 5 decimal places (~1.1m).
+ * Matches server/routes/route.js bit-for-bit so re-sequencing invalidates stale cached geometry.
+ */
+export function computeStopSignature(stops) {
+  if (!Array.isArray(stops) || stops.length < 2) return '';
+  const raw = stops
+    .map((pt) => `${Number(pt[0]).toFixed(5)},${Number(pt[1]).toFixed(5)}`)
+    .join(';');
+  let h1 = 0xdeadbeef ^ raw.length;
+  let h2 = 0x41c6ce57 ^ raw.length;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return `v1_${stops.length}_${(h2 >>> 0).toString(16).padStart(8, '0')}${(h1 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+/**
  * Fast bitwise polyline6 decoder for Valhalla's 1e-6 delta-encoded geometry strings.
  * Returns array of [longitude, latitude] GeoJSON number pairs.
  */

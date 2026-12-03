@@ -714,6 +714,138 @@ assert('MapView map initialization runs with stable deps (does not recreate on p
 assert('MapView fitMapToBounds uses 45km threshold for intra-metro testing', mapViewCode.includes('dist <= 45000'));
 assert('MapView fitMapToBounds accounts for fullscreen card padding', mapViewCode.includes('isFullscreen ? 240 : 100'));
 
+// ---------------------------------------------------------------------------
+// S17: Road-Snapping Persistence, Paced Valhalla/OSRM, Zero Raw-Stop Leak & Rubber-Band Elimination
+// ---------------------------------------------------------------------------
+console.log('\nS17: Road-Snapping Persistence, Paced Valhalla/OSRM, Zero Raw-Stop Leak & Rubber-Band Elimination');
+
+import { createRequire } from 'module';
+import { haversineDistance as realHaversine, computeStopSignature as clientStopSignature } from '../utils/geoUtils.js';
+
+// Extract live pure functions directly from MapView.jsx source so tests execute the real component logic
+const interpMatch = mapViewCode.match(/function interpolateRouteCoordinates\([\s\S]*?\n\}/);
+const seqFnMatch = mapViewCode.match(/export function buildSequenceRouteGeoJSON\([\s\S]*?\n\}/);
+const actFnMatch = mapViewCode.match(/export function buildActiveRouteGeoJSON\([\s\S]*?\n\}/);
+
+assert('Extracted live GeoJSON builders from MapView.jsx', Boolean(interpMatch && seqFnMatch && actFnMatch));
+
+const buildLiveFns = new Function(
+  'getStopCoords',
+  'haversineDistance',
+  `${interpMatch[0]}\n${seqFnMatch[0].replace(/^export\s+/, '')}\n${actFnMatch[0].replace(/^export\s+/, '')}\nreturn { interpolateRouteCoordinates, buildSequenceRouteGeoJSON, buildActiveRouteGeoJSON };`
+);
+const {
+  buildSequenceRouteGeoJSON: liveBuildSequenceRouteGeoJSON,
+  buildActiveRouteGeoJSON: liveBuildActiveRouteGeoJSON
+} = buildLiveFns(getStopCoords, realHaversine);
+
+// 1. Verify buildSequenceRouteGeoJSON(stops, null, true) returns 0 features (no raw stop leak)
+const initialLoadSeqGJ = liveBuildSequenceRouteGeoJSON(ATL, null, true);
+assert('buildSequenceRouteGeoJSON(stops, null, true) returns 0 features (no raw stop-to-stop leak)', initialLoadSeqGJ.features.length === 0);
+
+const singleCoordSeqGJ = liveBuildSequenceRouteGeoJSON(ATL, [[-84.388, 33.749]], true);
+assert('buildSequenceRouteGeoJSON(stops, [<2 coords], true) returns 0 features', singleCoordSeqGJ.features.length === 0);
+
+const validSolvedSeqGJ = liveBuildSequenceRouteGeoJSON(ATL, [[-84.388, 33.749], [-84.389, 33.750]], true);
+assert('buildSequenceRouteGeoJSON keeps MultiPoint geometry for solved road-snapped coords',
+  validSolvedSeqGJ.features.length === 1 &&
+  validSolvedSeqGJ.features[0].geometry.type === 'MultiPoint' &&
+  validSolvedSeqGJ.features[0].geometry.coordinates.length >= 2
+);
+
+// 2. Verify buildActiveRouteGeoJSON trims passed vertices cleanly without rubber-banding back to coords[1]
+const roadVertices = [
+  [-84.0900, 34.0500], // v0 (start, passed)
+  [-84.0850, 34.0500], // v1 (~460m east, passed)
+  [-84.0800, 34.0500], // v2 (~920m east, approaching)
+  [-84.0750, 34.0500]  // v3 (~1380m east, target)
+];
+
+// Driver is 15m west of v2 (~3m north of road, well past v0 and v1, within 40m of road)
+const driverNearV2 = { longitude: -84.08016, latitude: 34.05002 };
+const trimmedActGJ = liveBuildActiveRouteGeoJSON(ATL, 0, roadVertices, driverNearV2, true);
+assert('buildActiveRouteGeoJSON returns 1 MultiPoint feature when on-route',
+  trimmedActGJ.features.length === 1 && trimmedActGJ.features[0].geometry.type === 'MultiPoint'
+);
+const trimmedPts = trimmedActGJ.features[0].geometry.coordinates;
+assert('Trimmed active route starts at driver location when within 40m',
+  Math.abs(trimmedPts[0][0] - driverNearV2.longitude) < 1e-6 &&
+  Math.abs(trimmedPts[0][1] - driverNearV2.latitude) < 1e-6
+);
+assert('Trimmed active route drops passed v0 and v1 completely (no segment back to coords[1])',
+  trimmedPts.every((pt) => pt[0] >= -84.0802)
+);
+// Verify monotonic eastward progression (no backward jump to coords[1])
+let isMonotonicEast = true;
+for (let i = 1; i < trimmedPts.length; i++) {
+  if (trimmedPts[i][0] < trimmedPts[i - 1][0] - 1e-6) {
+    isMonotonicEast = false;
+    break;
+  }
+}
+assert('Trimmed active route progresses strictly forward toward destination without backtracking', isMonotonicEast);
+
+// Off-route (>40m away, e.g. ~220m north across buildings): must NOT prepend driverLoc
+const driverOffRoute = { longitude: -84.0850, latitude: 34.0520 };
+const offRouteActGJ = liveBuildActiveRouteGeoJSON(ATL, 0, roadVertices, driverOffRoute, true);
+const offRoutePts = offRouteActGJ.features[0].geometry.coordinates;
+assert('Off-route (>40m) active route does NOT prepend driver location (no rubber-band across buildings)',
+  offRoutePts.every((pt) => Math.abs(pt[1] - 34.0500) < 1e-5)
+);
+
+// 3. MapView cleanup & MultiPoint circle preservation checks
+assert('MapView has removed test-triangle source and test-triangle-layer',
+  !mapViewCode.includes('test-triangle') && !mapViewCode.includes('test-triangle-layer')
+);
+assert('MapView keeps sequence-route and active-route as circle layers',
+  /id:\s*'sequence-route',\s*type:\s*'circle'/.test(mapViewCode) &&
+  /id:\s*'active-route',\s*type:\s*'circle'/.test(mapViewCode)
+);
+
+// 4. Server Manifest schema, Polyline6 round-trip, stopSignature parity, and OSRM/pacing checks
+const manifestModelCode = fs.readFileSync(path.join(__dirname, '../../../server/models/Manifest.js'), 'utf8');
+assert('Manifest schema defines routeGeometry.sequencePolyline6 and stopSignature',
+  manifestModelCode.includes('routeGeometry:') &&
+  manifestModelCode.includes('sequencePolyline6: String') &&
+  manifestModelCode.includes('stopSignature: String')
+);
+
+const serverReq = createRequire(serverRoutePath);
+const serverRouteMod = serverReq(serverRoutePath);
+const testRoundTripCoords = [
+  [-84.081234, 34.062145],
+  [-84.073412, 34.054389],
+  [-84.135201, 34.015502]
+];
+const encodedPoly6 = serverRouteMod.encodePolyline6(testRoundTripCoords);
+const decodedPoly6 = serverRouteMod.decodePolyline6(encodedPoly6);
+assert('encodePolyline6 -> decodePolyline6 round-trips accurately to 1e-6',
+  decodedPoly6.length === 3 &&
+  testRoundTripCoords.every((pt, idx) =>
+    Math.abs(pt[0] - decodedPoly6[idx][0]) <= 1e-6 &&
+    Math.abs(pt[1] - decodedPoly6[idx][1]) <= 1e-6
+  )
+);
+
+const sigA = serverRouteMod.computeStopSignature(testRoundTripCoords);
+const sigClient = clientStopSignature(testRoundTripCoords);
+const sigReordered = serverRouteMod.computeStopSignature([testRoundTripCoords[1], testRoundTripCoords[0], testRoundTripCoords[2]]);
+assert('Server and client computeStopSignature match bit-for-bit', sigA.length > 10 && sigA === sigClient);
+assert('Re-sequencing stops invalidates stopSignature', sigA !== sigReordered);
+
+assert('Server route.js removes hardcoded localhost:8002 default and adds OSRM fallback',
+  !updatedServerRouteCode.includes('localhost:8002') &&
+  updatedServerRouteCode.includes('router.project-osrm.org') &&
+  updatedServerRouteCode.includes('VALHALLA_CHUNK_PAUSE_MS')
+);
+assert('Client routing.js includes OSRM fallback and passes manifestId to api.calculateSequenceRoute',
+  routingCode.includes('router.project-osrm.org') &&
+  routingCode.includes('api.calculateSequenceRoute(validCoords, manifestId)')
+);
+assert('NavigationPage passes manifest?._id to routingService.calculateSequenceRoute',
+  navPageCode.includes('routingService.calculateSequenceRoute(stopPoints, manifest?._id)')
+);
+
 // Summary
 console.log('\n=== Results: '+pass+' passed, '+fail+' failed ===\n');
 if(fail>0) process.exit(1);

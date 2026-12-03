@@ -113,11 +113,11 @@ export const api = {
       body: JSON.stringify({ brandName, trackingPrefix })
     }),
 
-  // Valhalla Routing Proxies
-  calculateSequenceRoute: (stops) =>
+  // Valhalla / OSRM Routing Proxies
+  calculateSequenceRoute: (stops, manifestId = null) =>
     request('/api/route/sequence', {
       method: 'POST',
-      body: JSON.stringify({ stops })
+      body: JSON.stringify(manifestId ? { stops, manifestId } : { stops })
     }),
   calculateActiveRoute: (start, end) =>
     request('/api/route/active', {
@@ -136,4 +136,3 @@ export const api = {
 };
 
 export default api;
-

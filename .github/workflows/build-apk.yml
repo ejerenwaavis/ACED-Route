@@ -235,9 +235,9 @@ jobs:
             set -e
             cd /home/acedzagz/acedroute
             git pull origin main
-            # Restart the Node.js app via Passenger (touch tmp/restart.txt)
-            mkdir -p tmp
-            touch tmp/restart.txt
+            # Restart the Node.js app via Passenger (PassengerAppRoot is /home/acedzagz/acedroute/server)
+            mkdir -p tmp server/tmp
+            touch tmp/restart.txt server/tmp/restart.txt
             echo "Server restarted at $(date)"
           ENDSSH
           echo "Server deploy complete."

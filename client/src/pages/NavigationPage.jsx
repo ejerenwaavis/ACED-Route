@@ -23,6 +23,7 @@ import NextStopCard from '../components/navigation/NextStopCard';
 import { useNavigationGuidance } from '../hooks/useNavigationGuidance';
 import { useLanguage, getLanguage, translateManeuver } from '../utils/i18n';
 import { haversineDistance, getStopCoords } from '../utils/geoUtils';
+import { decodePolyline6, computeStopSignature } from '../utils/geoUtils';
 import { getCachedCoordinates } from '../utils/geocodeCache';
 
 export default function NavigationPage({ manifest, stops: initialStops, onRouteComplete }) {
@@ -102,7 +103,24 @@ export default function NavigationPage({ manifest, stops: initialStops, onRouteC
       }
 
       try {
-        const result = await routingService.calculateSequenceRoute(stopPoints);
+        // Instant 0ms hydration when Manifest already carries matching persisted MongoDB routeGeometry
+        const persisted = manifest?.routeGeometry;
+        if (
+          persisted?.sequencePolyline6 &&
+          persisted?.stopSignature &&
+          persisted.stopSignature === computeStopSignature(stopPoints)
+        ) {
+          const hydratedCoords = decodePolyline6(persisted.sequencePolyline6);
+          if (hydratedCoords.length >= 2) {
+            if (isMounted) {
+              setSequenceRouteCoords(hydratedCoords);
+              setIsSequenceRoadSnapped(true);
+            }
+            return;
+          }
+        }
+
+        const result = await routingService.calculateSequenceRoute(stopPoints, manifest?._id);
         if (isMounted && result) {
           setSequenceRouteCoords(result.coordinates);
           setIsSequenceRoadSnapped(Boolean(result.isRoadSnapped));
@@ -118,7 +136,7 @@ export default function NavigationPage({ manifest, stops: initialStops, onRouteC
 
     fetchSequenceRoute();
     return () => { isMounted = false; };
-  }, [stops]);
+  }, [stops, manifest?._id]);
 
   // Track Driver GPS Location with Heading Calculation & Speed Smoothing
   const lastGpsPosRef = useRef(null);
@@ -257,12 +275,11 @@ export default function NavigationPage({ manifest, stops: initialStops, onRouteC
   // Off-route rerouting handler
   const handleRerouteNeeded = async (newStartCoords) => {
     if (!activeStop) return;
-    const targetCoords = activeAddr.location?.coordinates || activeStop.coordinates;
+    const targetCoords = getStopCoords(activeStop) || getStopCoords(activeAddr);
     if (!targetCoords || targetCoords.length < 2) return;
-    const targetLatLng = [targetCoords[1], targetCoords[0]];
 
     try {
-      const routeResult = await routingService.calculateRoute(newStartCoords, targetLatLng);
+      const routeResult = await routingService.calculateRoute(newStartCoords, targetCoords);
       if (routeResult && routeResult.coordinates && routeResult.coordinates.length) {
         setCurrentRouteResult(routeResult);
         setActiveRouteCoords(routeResult.coordinates);
@@ -551,13 +568,19 @@ export default function NavigationPage({ manifest, stops: initialStops, onRouteC
       {activeStop ? (() => {
         let legDistanceStr = null;
         let legEtaStr = null;
-        const targetCoords = activeAddr.location?.coordinates || activeStop.coordinates;
+        const targetCoords = getStopCoords(activeStop) || getStopCoords(activeAddr);
         if (targetCoords && targetCoords.length >= 2) {
           const isApprox = !isActiveRoadSnapped;
           const approxPrefix = isApprox ? '~' : '';
           const approxSuffix = isApprox ? ' (approx)' : '';
 
-          if (currentRouteResult?.summary?.length != null) {
+          if (currentRouteResult?.distanceMeters != null) {
+            const miles = currentRouteResult.distanceMeters / 1609.344;
+            legDistanceStr = `${approxPrefix}${miles.toFixed(1)} mi${approxSuffix}`;
+            if (currentRouteResult.durationSeconds != null) {
+              legEtaStr = `${approxPrefix}${Math.max(1, Math.round(currentRouteResult.durationSeconds / 60))} min${approxSuffix}`;
+            }
+          } else if (currentRouteResult?.summary?.length != null) {
             const miles = currentRouteResult.summary.length * 0.621371;
             legDistanceStr = `${approxPrefix}${miles.toFixed(1)} mi${approxSuffix}`;
             if (currentRouteResult.summary.time != null) {

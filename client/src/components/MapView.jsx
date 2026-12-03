@@ -116,36 +116,24 @@ function interpolateRouteCoordinates(coords, spacingMeters = 8) {
 }
 
 /**
- * Builds standard GeoJSON FeatureCollection LineString connecting all manifest stops in sequence.
- * STRICT: Returns empty features when isRoadSnapped === false (no straight stick lines).
+ * Builds standard GeoJSON FeatureCollection connecting all manifest stops in sequence.
+ * STRICT: Returns empty features when isRoadSnapped === false OR when solved sequenceCoords
+ * are not yet available (no raw stop-to-stop straight stick lines).
  */
 export function buildSequenceRouteGeoJSON(stopsList, sequenceCoords = null, isRoadSnapped = true) {
   if (!isRoadSnapped) {
     return { type: 'FeatureCollection', features: [] };
   }
-  if (sequenceCoords && sequenceCoords.length >= 2) {
-    const sanitizedCoords = sequenceCoords.filter(pt => pt && pt.length >= 2 && !isNaN(pt[0]) && !isNaN(pt[1]));
-    if (sanitizedCoords.length >= 2) {
-      const denseCoords = interpolateRouteCoordinates(sanitizedCoords, 8);
-      return {
-        type: 'FeatureCollection',
-        features: [
-          {
-            type: 'Feature',
-            geometry: {
-              type: 'MultiPoint',
-              coordinates: denseCoords
-            },
-            properties: {}
-          }
-        ]
-      };
-    }
-  }
-  const validCoords = (stopsList || []).map(getStopCoords).filter(Boolean);
-  if (validCoords.length < 2) {
+  if (!sequenceCoords || sequenceCoords.length < 2) {
     return { type: 'FeatureCollection', features: [] };
   }
+  const sanitizedCoords = sequenceCoords.filter(
+    (pt) => pt && pt.length >= 2 && !isNaN(pt[0]) && !isNaN(pt[1])
+  );
+  if (sanitizedCoords.length < 2) {
+    return { type: 'FeatureCollection', features: [] };
+  }
+  const denseCoords = interpolateRouteCoordinates(sanitizedCoords, 8);
   return {
     type: 'FeatureCollection',
     features: [
@@ -153,7 +141,7 @@ export function buildSequenceRouteGeoJSON(stopsList, sequenceCoords = null, isRo
         type: 'Feature',
         geometry: {
           type: 'MultiPoint',
-          coordinates: validCoords
+          coordinates: denseCoords
         },
         properties: {}
       }
@@ -199,25 +187,72 @@ export function buildSequenceDotTrailGeoJSON(stopsList, isRoadSnapped = true) {
 }
 
 /**
- * Builds standard GeoJSON FeatureCollection LineString for active target route leg.
+ * Builds standard GeoJSON FeatureCollection for active target route leg.
  * STRICT: Returns empty features when isRoadSnapped === false (no straight stick lines).
+ * Trims passed vertices forward from the driver's position and only prepends driverLoc
+ * when within 40 meters of the road-snapped route (preventing rubber-banding across buildings).
  */
 export function buildActiveRouteGeoJSON(stopsList, activeIdx, activeRouteCoords, driverLoc, isRoadSnapped = true) {
   if (!isRoadSnapped) {
     return { type: 'FeatureCollection', features: [] };
   }
-  let coords = null;
-  const dlLng = Array.isArray(driverLoc) ? driverLoc[0] : driverLoc?.longitude;
-  const dlLat = Array.isArray(driverLoc) ? driverLoc[1] : driverLoc?.latitude;
-  const hasDriverLoc = dlLng != null && dlLat != null && !isNaN(dlLng) && !isNaN(dlLat);
+  if (!activeRouteCoords || activeRouteCoords.length < 2) {
+    return { type: 'FeatureCollection', features: [] };
+  }
 
-  if (activeRouteCoords && activeRouteCoords.length > 1) {
-    coords = activeRouteCoords.filter(pt => pt && pt.length >= 2 && !isNaN(pt[0]) && !isNaN(pt[1])).map(pt => [...pt]);
-    // Snap route head directly to vehicle location so line is never disconnected
-    if (hasDriverLoc && coords.length > 0) {
-      coords[0] = [dlLng, dlLat];
+  const rawCoords = activeRouteCoords
+    .filter((pt) => pt && pt.length >= 2 && !isNaN(pt[0]) && !isNaN(pt[1]))
+    .map((pt) => [Number(pt[0]), Number(pt[1])]);
+
+  if (rawCoords.length < 2) {
+    return { type: 'FeatureCollection', features: [] };
+  }
+
+  // Densify road segments at 8m resolution first so long straight streets trim smoothly
+  // and on-road distance checks never falsely exceed 40m mid-block.
+  let coords = interpolateRouteCoordinates(rawCoords, 8);
+
+  const dlLng = Array.isArray(driverLoc) ? Number(driverLoc[0]) : Number(driverLoc?.longitude);
+  const dlLat = Array.isArray(driverLoc) ? Number(driverLoc[1]) : Number(driverLoc?.latitude);
+  const hasDriverLoc =
+    driverLoc != null && dlLng != null && dlLat != null && !isNaN(dlLng) && !isNaN(dlLat);
+
+  if (hasDriverLoc && coords.length >= 2) {
+    let closestIdx = 0;
+    let minDist = Infinity;
+    for (let i = 0; i < coords.length; i++) {
+      const d = haversineDistance(dlLat, dlLng, coords[i][1], coords[i][0]);
+      if (d < minDist) {
+        minDist = d;
+        closestIdx = i;
+      }
     }
-    coords = interpolateRouteCoordinates(coords, 8);
+
+    if (minDist <= 40) {
+      let forwardIdx = closestIdx;
+      // If driver has already passed closestIdx along the segment toward closestIdx + 1,
+      // advance slice by 1 so prepending [dlLng, dlLat] never creates a micro-backtrack.
+      if (closestIdx + 1 < coords.length) {
+        const curPt = coords[closestIdx];
+        const nextPt = coords[closestIdx + 1];
+        const dot =
+          (dlLng - curPt[0]) * (nextPt[0] - curPt[0]) +
+          (dlLat - curPt[1]) * (nextPt[1] - curPt[1]);
+        if (dot > 0) {
+          forwardIdx = closestIdx + 1;
+        }
+      }
+      const remaining = coords.slice(forwardIdx);
+      const headConnector = interpolateRouteCoordinates([[dlLng, dlLat], remaining[0]], 8);
+      coords = [...headConnector.slice(0, -1), ...remaining];
+      if (coords.length < 2) {
+        coords = [[dlLng, dlLat], remaining[0]];
+      }
+    } else {
+      // Off-route (>40m): keep road-snapped line intact from closest forward vertex without rubber-banding
+      const safeSliceIdx = Math.min(closestIdx, coords.length - 2);
+      coords = coords.slice(safeSliceIdx);
+    }
   }
 
   if (coords && coords.length >= 2) {
@@ -487,12 +522,12 @@ export default function MapView({
         const seqRendered = rendered.filter(f => f.layer.id === 'sequence-route').length;
         const actRendered = rendered.filter(f => f.layer.id === 'active-route').length;
 
-        // 2. CHECK LINE-COLOR SPECIFICALLY
+        // 2. CHECK CIRCLE-COLOR SPECIFICALLY (MultiPoint circle route layers)
         let seqColor, actColor, seqCasingColor, actCasingColor;
-        try { seqColor = map.getPaintProperty('sequence-route', 'line-color'); } catch (e) { seqColor = 'err'; }
-        try { actColor = map.getPaintProperty('active-route', 'line-color'); } catch (e) { actColor = 'err'; }
-        try { seqCasingColor = map.getPaintProperty('sequence-route-casing', 'line-color'); } catch (e) { seqCasingColor = 'err'; }
-        try { actCasingColor = map.getPaintProperty('active-route-casing', 'line-color'); } catch (e) { actCasingColor = 'err'; }
+        try { seqColor = map.getPaintProperty('sequence-route', 'circle-color'); } catch (e) { seqColor = 'err'; }
+        try { actColor = map.getPaintProperty('active-route', 'circle-color'); } catch (e) { actColor = 'err'; }
+        try { seqCasingColor = map.getPaintProperty('sequence-route-casing', 'circle-color'); } catch (e) { seqCasingColor = 'err'; }
+        try { actCasingColor = map.getPaintProperty('active-route-casing', 'circle-color'); } catch (e) { actCasingColor = 'err'; }
 
         // 3. CHECK FOR A FILTER EXCLUDING EVERYTHING
         let seqFilter, actFilter;
@@ -659,19 +694,6 @@ export default function MapView({
           paint: { 'circle-color': '#2676D9', 'circle-radius': 3, 'circle-pitch-alignment': 'map' }
         });
 
-        // TEST TRIANGLE - Also converted to dots to prove points work
-        safeAddSource(map, 'test-triangle', {
-          type: 'geojson',
-          data: {
-            type: 'Feature',
-            geometry: { type: 'MultiPoint', coordinates: [[-84.06, 34.09], [-84.065, 34.09], [-84.07, 34.09], [-84.07, 34.085], [-84.07, 34.08]] }
-          }
-        });
-        safeAddLayer(map, {
-          id: 'test-triangle-layer', type: 'circle', source: 'test-triangle',
-          paint: { 'circle-color': '#FF0000', 'circle-radius': 8, 'circle-pitch-alignment': 'map' }
-        });
-
         safeAddSource(map, 'sequence-dots-source', {
           type: 'geojson',
           data: buildSequenceDotTrailGeoJSON(curStops, isSequenceRoadSnappedRef.current)
@@ -681,7 +703,7 @@ export default function MapView({
           paint: { 'circle-radius': 4, 'circle-color': '#94a3b8', 'circle-pitch-alignment': 'map' }
         });
       } catch (seqErr) {
-        console.warn('Error setting up sequence layers:', seqErr);
+        diagnosticLogger.logRenderError('setup:sequence', seqErr);
       }
 
       // B. Active Target Leg Line -> Converted to dense MultiPoint circle layer
@@ -1082,15 +1104,15 @@ export default function MapView({
       console.error(diag3);
       diagnosticLogger.logRoutingEvent({ endpoint: 'DIAG-3', status: seqCoordCount > 0 ? 'SUCCESS' : 'WARN', level: seqCoordCount > 0 ? 'info' : 'warn', summary: diag3 });
 
-      // DIAG-4: Paint/visibility
+      // DIAG-4: Paint/visibility (circle properties for MultiPoint route layers)
       try {
         const seqVis = seqLayerExists ? map.getLayoutProperty('sequence-route', 'visibility') : 'LAYER_MISSING';
-        const seqOpacity = seqLayerExists ? map.getPaintProperty('sequence-route', 'line-opacity') : 'LAYER_MISSING';
-        const seqWidth = seqLayerExists ? map.getPaintProperty('sequence-route', 'line-width') : 'LAYER_MISSING';
+        const seqOpacity = seqLayerExists ? map.getPaintProperty('sequence-route', 'circle-opacity') : 'LAYER_MISSING';
+        const seqRadius = seqLayerExists ? map.getPaintProperty('sequence-route', 'circle-radius') : 'LAYER_MISSING';
         const actVis = actLayerExists ? map.getLayoutProperty('active-route', 'visibility') : 'LAYER_MISSING';
-        const actOpacity = actLayerExists ? map.getPaintProperty('active-route', 'line-opacity') : 'LAYER_MISSING';
-        const actWidth = actLayerExists ? map.getPaintProperty('active-route', 'line-width') : 'LAYER_MISSING';
-        const diag4 = `[DIAG-4] seq-route: vis=${seqVis} op=${seqOpacity} w=${seqWidth} | act-route: vis=${actVis} op=${actOpacity} w=${actWidth}`;
+        const actOpacity = actLayerExists ? map.getPaintProperty('active-route', 'circle-opacity') : 'LAYER_MISSING';
+        const actRadius = actLayerExists ? map.getPaintProperty('active-route', 'circle-radius') : 'LAYER_MISSING';
+        const diag4 = `[DIAG-4] seq-route: vis=${seqVis} op=${seqOpacity} r=${seqRadius} | act-route: vis=${actVis} op=${actOpacity} r=${actRadius}`;
         console.error(diag4);
         const layersOk = seqVis !== 'LAYER_MISSING' && actVis !== 'LAYER_MISSING';
         diagnosticLogger.logRoutingEvent({ endpoint: 'DIAG-4', status: layersOk ? 'SUCCESS' : 'WARN', level: layersOk ? 'info' : 'warn', summary: diag4 });

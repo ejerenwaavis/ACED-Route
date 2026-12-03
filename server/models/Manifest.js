@@ -20,7 +20,14 @@ const manifestSchema = new mongoose.Schema(
     driver: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
     routeDate: { type: Date, required: true },
     stops: [stopSchema],
-    status: { type: String, enum: ['uploaded', 'sequenced', 'in_progress', 'completed'], default: 'uploaded' }
+    status: { type: String, enum: ['uploaded', 'sequenced', 'in_progress', 'completed'], default: 'uploaded' },
+    routeGeometry: {
+      sequencePolyline6: String,
+      distanceMeters: Number,
+      durationSeconds: Number,
+      stopSignature: String,
+      solvedAt: Date
+    }
   },
   { timestamps: true }
 );
