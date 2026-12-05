@@ -846,6 +846,59 @@ assert('NavigationPage passes manifest?._id to routingService.calculateSequenceR
   navPageCode.includes('routingService.calculateSequenceRoute(stopPoints, manifest?._id)')
 );
 
+// ---------------------------------------------------------------------------
+// S18: Expired JWT Auto-Recovery, 365d Auth Lifetime & BarcodeTool Circuit CSV Support
+// ---------------------------------------------------------------------------
+console.log('\nS18: Expired JWT Auto-Recovery, 365d Auth Lifetime & BarcodeTool Circuit CSV Support');
+
+import { parseManifestContent } from '../utils/manifestParser.js';
+
+const circuitBarcodeToolCsv = [
+  '"Seq No","Address Line 1","City","State","Postal Code","Full Address","Barcode","Last Event","Notes"',
+  '"1","4810 YORKSHIRE LN","SUWANEE","GA","30024","4810 YORKSHIRE LN, SUWANEE, GA 30024","1LS722712458268","Scanned","Gate #1234"',
+  '"2","3740 DALWOOD DR","SUWANEE","GA","30024","3740 DALWOOD DR, SUWANEE, GA 30024","1LS722712523651","Delivered","Leave at porch"'
+].join('\n');
+
+const parsedCircuitA = await parseManifestContent(circuitBarcodeToolCsv);
+assert('BarcodeTool Circuit CSV detects Full Address column', parsedCircuitA.mapping.addressCol === 'Full Address');
+assert('BarcodeTool Circuit CSV does NOT confuse State column with statusCol',
+  parsedCircuitA.mapping.statusCol === 'Last Event' && parsedCircuitA.mapping.stateCol === 'State'
+);
+assert('BarcodeTool Circuit CSV extracts Barcode, Seq No, Notes, and Delivered status',
+  parsedCircuitA.stops.length === 2 &&
+  parsedCircuitA.stops[0].trackingNumber === '1LS722712458268' &&
+  parsedCircuitA.stops[0].notes === 'Gate #1234' &&
+  parsedCircuitA.stops[1].status === 'delivered'
+);
+
+const circuitSplitColsCsv = [
+  '"Barcode","Address Line 1","Address Line 2","City","State","Postal Code","Order","Latitude","Longitude"',
+  '"1LSCX999","3630 PEACHTREE PKWY","STE 100","SUWANEE","GA","30024","7","34.0589","-84.0988"'
+].join('\n');
+
+const parsedCircuitB = await parseManifestContent(circuitSplitColsCsv);
+assert('Split-column Circuit Import CSV concatenates Address Line 1 + Line 2 + City + State + Zip',
+  parsedCircuitB.stops[0].address === '3630 PEACHTREE PKWY STE 100, SUWANEE, GA 30024'
+);
+assert('Split-column Circuit Import CSV parses separate Latitude & Longitude columns',
+  Array.isArray(parsedCircuitB.stops[0].coordinates) &&
+  parsedCircuitB.stops[0].coordinates[0] === -84.0988 &&
+  parsedCircuitB.stops[0].coordinates[1] === 34.0589
+);
+
+const apiServiceCode = fs.readFileSync(path.join(__dirname, '../services/api.js'), 'utf8');
+const authRouteCode = fs.readFileSync(path.join(__dirname, '../../../server/routes/auth.js'), 'utf8');
+const appRootCode = fs.readFileSync(path.join(__dirname, '../App.jsx'), 'utf8');
+
+assert('api.js checks payload.exp and clears expired tokens in getUser()', apiServiceCode.includes('payload.exp * 1000 <= Date.now()'));
+assert('api.js clears token and dispatches aced:auth-expired on HTTP 401',
+  apiServiceCode.includes("window.dispatchEvent(new CustomEvent('aced:auth-expired'")
+);
+assert('App.jsx listens for aced:auth-expired to redirect cleanly to LoginScreen',
+  appRootCode.includes("window.addEventListener('aced:auth-expired'")
+);
+assert('auth.js issues 365-day driver JWTs', authRouteCode.includes("expiresIn: '365d'"));
+
 // Summary
 console.log('\n=== Results: '+pass+' passed, '+fail+' failed ===\n');
 if(fail>0) process.exit(1);

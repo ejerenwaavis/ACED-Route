@@ -85,7 +85,7 @@ router.get('/googleLoggedIn', (req, res, next) => {
         role: user.role || 'driver'
       },
       process.env.JWT_SECRET,
-      { expiresIn: '30d' }
+      { expiresIn: '365d' }
     );
 
     const scheme = process.env.MOBILE_APP_SCHEME || 'acedroute';

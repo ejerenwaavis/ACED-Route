@@ -14,51 +14,88 @@ import { useLanguage } from './utils/i18n';
 export default function App() {
   const { t } = useLanguage();
   const [user, setUser] = useState(getUser());
+  const [authNotice, setAuthNotice] = useState('');
   const [activeTab, setActiveTab] = useState('upload'); // 'upload' | 'sequencer' | 'navigation' | 'history'
 
   const [activeManifest, setActiveManifest] = useState(null);
   const [sequencedStops, setSequencedStops] = useState([]);
   const [pendingRegion, setPendingRegion] = useState(null);
 
-  // Check for Capacitor deep link or Web query param token
+  // Check for Capacitor deep link, Web query param token, and session-expiry events
   useEffect(() => {
     // 1. Web query param check (?token=...)
     const params = new URLSearchParams(window.location.search);
     const token = params.get('token');
     if (token) {
       setToken(token);
+      setAuthNotice('');
       setUser(getUser());
       window.history.replaceState({}, document.title, window.location.pathname);
     }
 
-    // 2. Capacitor native deep link check
+    // 2. Automatic 401 / expired-JWT interception
+    const handleAuthExpired = (e) => {
+      setAuthNotice(e?.detail?.message || 'Your sign-in session expired. Please sign in again.');
+      setUser(null);
+    };
+    const handleVisibilityCheck = () => {
+      if (document.visibilityState === 'visible') {
+        const current = getUser();
+        if (!current && user) {
+          setAuthNotice('Your sign-in session expired. Please sign in again.');
+          setUser(null);
+        }
+      }
+    };
+    window.addEventListener('aced:auth-expired', handleAuthExpired);
+    document.addEventListener('visibilitychange', handleVisibilityCheck);
+
+    // 3. Capacitor native deep link check
+    let appUrlListener = null;
     if (window.Capacitor) {
       import('@capacitor/app')
         .then(({ App: CapApp }) => {
-          CapApp.addListener('appUrlOpen', (data) => {
+          CapApp.addListener('appUrlOpen', async (data) => {
             try {
               const url = new URL(data.url);
               if (url.host === 'auth-callback') {
                 const deepToken = url.searchParams.get('token');
                 if (deepToken) {
                   setToken(deepToken);
+                  setAuthNotice('');
                   setUser(getUser());
+                  try {
+                    const { Browser } = await import('@capacitor/browser');
+                    await Browser.close();
+                  } catch (_) {}
                 }
               }
             } catch (e) {
               console.warn('Error parsing deep link url:', e);
             }
-          });
+          }).then((h) => { appUrlListener = h; });
         })
         .catch(() => {});
     }
+
+    return () => {
+      window.removeEventListener('aced:auth-expired', handleAuthExpired);
+      document.removeEventListener('visibilitychange', handleVisibilityCheck);
+      if (appUrlListener && typeof appUrlListener.remove === 'function') {
+        appUrlListener.remove();
+      }
+    };
   }, []);
 
   // Strict Authentication Gate: Never render internal app components if not authenticated
   if (!user) {
     return (
       <LoginScreen
-        onLoginSuccess={() => setUser(getUser())}
+        authNotice={authNotice}
+        onLoginSuccess={() => {
+          setAuthNotice('');
+          setUser(getUser());
+        }}
       />
     );
   }

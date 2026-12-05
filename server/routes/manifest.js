@@ -62,6 +62,7 @@ router.post('/', requireAuth, async (req, res) => {
         trackingNumber: s.trackingNumber || '',
         manifestPosition: i,
         status: isDelivered ? 'delivered' : (s.status === 'skipped' ? 'skipped' : 'pending'),
+        notes: s.notes ? String(s.notes).trim() : undefined,
         completedAt: isDelivered ? (s.completedAt || new Date()) : undefined
       });
     }

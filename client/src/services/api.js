@@ -34,9 +34,31 @@ export const getUser = () => {
   const t = getToken();
   if (!t) return null;
   try {
-    const payload = JSON.parse(atob(t.split('.')[1]));
+    // Reject unsigned local dev tokens when pointing at a remote production server
+    const base = getApiBase();
+    const isLocalServer = base.includes('localhost') || base.includes('127.0.0.1');
+    if (!isLocalServer && t.endsWith('.dev_signature_for_testing')) {
+      removeToken();
+      return null;
+    }
+
+    const parts = t.split('.');
+    if (parts.length < 2 || !parts[1]) {
+      removeToken();
+      return null;
+    }
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const payload = JSON.parse(atob(padded));
+
+    // Automatically clear expired JWTs so stale tokens never trap the UI in a fake logged-in state
+    if (payload.exp && payload.exp * 1000 <= Date.now()) {
+      removeToken();
+      return null;
+    }
     return payload;
   } catch (e) {
+    removeToken();
     return null;
   }
 };
@@ -59,12 +81,20 @@ async function request(path, options = {}) {
     headers
   });
 
+  const data = await res.json().catch(() => ({}));
   if (res.status === 401) {
-    // If token expired, clear
-    // removeToken();
+    removeToken();
+    const authMsg = 'Your sign-in session expired. Please sign in with Google again.';
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('aced:auth-expired', { detail: { message: authMsg } }));
+    }
+    const err = new Error(authMsg);
+    err.status = 401;
+    err.statusText = res.statusText;
+    err.response = data;
+    throw err;
   }
 
-  const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const errorMsg = data.error || data.message || `HTTP ${res.status}`;
     const err = new Error(errorMsg);

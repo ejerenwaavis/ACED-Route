@@ -142,7 +142,8 @@ export default function UploadPage({ onManifestUploaded }) {
           trackingNumber: s.trackingNumber,
           address: s.address,
           coordinates: coords,
-          status: s.status || 'pending'
+          status: s.status || 'pending',
+          notes: s.notes || undefined
         };
       });
       const createdManifest = await api.uploadManifest(routeDate, payloadStops);

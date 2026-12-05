@@ -73,6 +73,10 @@ export function detectColumns(fields = [], sampleRows = []) {
     }
   }
 
+  // 1b. Detect separate Latitude / Longitude columns (Circuit, Spoke, RoadWarrior, OnTrac)
+  const latCol = cols.find((c) => /^(lat|latitude|stop[_\s]*lat|dest[_\s]*lat)$/i.test(c.clean))?.raw;
+  const lngCol = cols.find((c) => /^(lng|lon|long|longitude|stop[_\s]*lng|stop[_\s]*lon|dest[_\s]*lng|dest[_\s]*lon)$/i.test(c.clean))?.raw;
+
   // 2. Detect Barcode / Tracking Number Column
   let trackingCol = cols.find((c) =>
     /^(barcode|tracking|tracking\s*#|tracking\s*no|tracking_no|tracking_number|trackingnumber|package_id|pkg_id|pkg\s*#|label_id|waybill|pro_number|pro\s*#)$/i.test(c.clean)
@@ -81,7 +85,7 @@ export function detectColumns(fields = [], sampleRows = []) {
   if (!trackingCol) {
     trackingCol = cols.find((c) =>
       /(barcode|tracking|package|pkg|label|waybill)/i.test(c.clean) &&
-      !/(gps|address|time|date|event|status|seq)/i.test(c.clean)
+      !/(gps|address|time|date|event|status|seq|note)/i.test(c.clean)
     )?.raw;
   }
 
@@ -89,17 +93,34 @@ export function detectColumns(fields = [], sampleRows = []) {
     trackingCol = cols[0].raw;
   }
 
-  // 3. Detect Delivery Address Column
-  // Strictly EXCLUDE GPS column and coordinate columns!
+  // 3. Secondary Address Components (if split across columns like Circuit / Spoke exports)
+  const address2Col = cols.find((c) =>
+    /^(address\s*line\s*2|address\s*2|address2|apt|apartment|unit|suite|ste)$/i.test(c.clean)
+  )?.raw;
+  const cityCol = cols.find((c) => /^(city|town|locality|suburb)$/i.test(c.clean))?.raw;
+  const stateCol = cols.find((c) => /^(state|province|region)$/i.test(c.clean))?.raw;
+  const zipCol = cols.find((c) => /^(zip|zipcode|zip\s*code|postal|postal\s*code|postcode)$/i.test(c.clean))?.raw;
+
+  // 4. Detect Delivery Address Column
+  // Strictly EXCLUDE GPS/lat/lng, secondary address parts, and non-address metadata!
+  const excludedAddrCols = new Set([gpsCol, latCol, lngCol, address2Col, cityCol, stateCol, zipCol].filter(Boolean));
   const addressCandidates = cols.filter(
     (c) =>
-      c.raw !== gpsCol &&
-      !/(gps|coord|coordinate|ip\b|mac\b|email|web|url|event|time|date|seq|status|barcode|track|pkg|package)/i.test(c.clean)
+      !excludedAddrCols.has(c.raw) &&
+      !/(gps|coord|coordinate|lat|lng|lon|longitude|latitude|ip\b|mac\b|email|web|url|event|time|date|seq|order|status|barcode|track|pkg|package|note|comment|recipient|name|phone)/i.test(c.clean)
   );
 
-  let addressCol = addressCandidates.find((c) =>
-    /^(delivery\s*address|deliveryaddress|street\s*address|streetaddress|address\s*1|address1|dest\s*address|destination\s*address|ship\s*to\s*address|shiptoaddress|cust\s*address|customer\s*address)$/i.test(c.clean)
-  )?.raw;
+  // Prefer complete pre-assembled Full Address when present and populated (e.g. BarcodeTool Circuit export)
+  let addressCol = addressCandidates.find((c) => {
+    if (!/^(full\s*address|full_address|formatted\s*address)$/i.test(c.clean)) return false;
+    return sampleRows.length === 0 || sampleRows.some((r) => r[c.raw] && String(r[c.raw]).trim().length > 3);
+  })?.raw;
+
+  if (!addressCol) {
+    addressCol = addressCandidates.find((c) =>
+      /^(delivery\s*address|deliveryaddress|address\s*line\s*1|address_line_1|street\s*address|streetaddress|address\s*1|address1|dest\s*address|destination\s*address|ship\s*to\s*address|shiptoaddress|cust\s*address|customer\s*address)$/i.test(c.clean)
+    )?.raw;
+  }
 
   if (!addressCol) {
     addressCol = addressCandidates.find((c) => /^address$/i.test(c.clean))?.raw;
@@ -124,30 +145,35 @@ export function detectColumns(fields = [], sampleRows = []) {
     }
   }
 
-  // 4. Secondary Address Components (if split)
-  const cityCol = cols.find((c) => /^(city|town|locality)$/i.test(c.clean))?.raw;
-  const stateCol = cols.find((c) => /^(state|province|region)$/i.test(c.clean))?.raw;
-  const zipCol = cols.find((c) => /^(zip|zipcode|zip\s*code|postal|postal\s*code)$/i.test(c.clean))?.raw;
-
-  // 5. Sequence Column (e.g. Seq No in OnTrac / Amazon manifests)
+  // 5. Sequence Column (e.g. Seq No in OnTrac / BarcodeTool, Order / Stop # in Circuit)
   const seqCol = cols.find((c) =>
-    /^(seq|seq\s*no|seq_no|sequence|sequence\s*no|stop\s*no|stop\s*#|stop_number|run\s*order)$/i.test(c.clean)
+    /^(seq|seq\s*no|seq_no|sequence|sequence\s*no|stop\s*no|stop\s*#|stop_number|run\s*order|order)$/i.test(c.clean)
   )?.raw;
 
-  // 6. Delivery Status / Event Column (e.g. Last Event)
+  // 6. Delivery Status / Event Column (strictly exclude stateCol so "State"='GA' never hijacks statusCol)
   const statusCol = cols.find((c) =>
-    /^(last\s*event|status|delivery\s*status|event|state)$/i.test(c.clean)
+    c.raw !== stateCol &&
+    /^(last\s*event|delivery\s*status|package\s*status|stop\s*status|status|event)$/i.test(c.clean)
+  )?.raw;
+
+  // 7. Stop / Delivery Notes Column (Circuit / BarcodeTool / Spoke)
+  const notesCol = cols.find((c) =>
+    /^(notes|note|delivery\s*notes|driver\s*notes|instructions|delivery\s*instructions|comments)$/i.test(c.clean)
   )?.raw;
 
   return {
     trackingCol: trackingCol || '',
     addressCol: addressCol || '',
+    address2Col: address2Col || '',
     gpsCol: gpsCol || '',
+    latCol: latCol || '',
+    lngCol: lngCol || '',
     cityCol: cityCol || '',
     stateCol: stateCol || '',
     zipCol: zipCol || '',
     seqCol: seqCol || '',
-    statusCol: statusCol || ''
+    statusCol: statusCol || '',
+    notesCol: notesCol || ''
   };
 }
 
@@ -158,12 +184,16 @@ export function buildStopsFromRows(rows, fields, mapping = {}) {
   const {
     trackingCol,
     addressCol,
+    address2Col,
     gpsCol,
+    latCol,
+    lngCol,
     cityCol,
     stateCol,
     zipCol,
     seqCol,
-    statusCol
+    statusCol,
+    notesCol
   } = mapping;
 
   const stops = [];
@@ -171,24 +201,34 @@ export function buildStopsFromRows(rows, fields, mapping = {}) {
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
 
-    // 1. Build delivery address
+    // 1. Build delivery address (cleanly appending Address Line 2, City, State, and Postal Code when split)
     let address = '';
     if (addressCol && row[addressCol]) {
       address = String(row[addressCol]).trim();
-      if (cityCol && row[cityCol] && !address.toLowerCase().includes(row[cityCol].toLowerCase())) {
-        address += `, ${row[cityCol].trim()}`;
+      if (address2Col && row[address2Col]) {
+        const line2 = String(row[address2Col]).trim();
+        if (line2 && !address.toLowerCase().includes(line2.toLowerCase())) {
+          address += ` ${line2}`;
+        }
       }
-      if (stateCol && row[stateCol] && !address.toLowerCase().includes(row[stateCol].toLowerCase())) {
-        address += ` ${row[stateCol].trim()}`;
+      if (cityCol && row[cityCol] && !address.toLowerCase().includes(String(row[cityCol]).trim().toLowerCase())) {
+        address += `, ${String(row[cityCol]).trim()}`;
       }
-      if (zipCol && row[zipCol] && !address.includes(row[zipCol])) {
-        address += ` ${row[zipCol].trim()}`;
+      if (stateCol && row[stateCol]) {
+        const st = String(row[stateCol]).trim();
+        const stRegex = new RegExp(`\\b${st.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
+        if (st && !stRegex.test(address)) {
+          address += `, ${st}`;
+        }
+      }
+      if (zipCol && row[zipCol] && !address.includes(String(row[zipCol]).trim())) {
+        address += ` ${String(row[zipCol]).trim()}`;
       }
     } else {
-      // Fallback: join columns that are not tracking, gps, status, or seq
+      // Fallback: join columns that are not tracking, gps, status, seq, or notes
       address = Object.entries(row)
         .filter(([k, v]) => {
-          if (k === trackingCol || k === gpsCol || k === seqCol || k === statusCol) return false;
+          if (k === trackingCol || k === gpsCol || k === latCol || k === lngCol || k === seqCol || k === statusCol || k === notesCol) return false;
           if (isCoordinateString(v)) return false;
           return Boolean(v);
         })
@@ -202,10 +242,17 @@ export function buildStopsFromRows(rows, fields, mapping = {}) {
       ? String(row[trackingCol]).trim()
       : `PKG-${i + 1}`;
 
-    // 3. Extract GPS coordinates if present
+    // 3. Extract GPS coordinates if present (combined GPS column OR separate Latitude/Longitude columns)
     let coordinates = null;
     if (gpsCol && row[gpsCol]) {
       coordinates = parseGpsCoordinates(row[gpsCol]);
+    }
+    if (!coordinates && latCol && lngCol && row[latCol] != null && row[lngCol] != null) {
+      const latNum = parseFloat(String(row[latCol]).trim());
+      const lngNum = parseFloat(String(row[lngCol]).trim());
+      if (!isNaN(latNum) && !isNaN(lngNum) && Math.abs(latNum) <= 90 && Math.abs(lngNum) <= 180 && (latNum !== 0 || lngNum !== 0)) {
+        coordinates = [lngNum, latNum];
+      }
     }
 
     // 4. Extract sequence number if present
@@ -226,6 +273,9 @@ export function buildStopsFromRows(rows, fields, mapping = {}) {
       }
     }
 
+    // 6. Extract stop notes if present
+    const notes = (notesCol && row[notesCol]) ? String(row[notesCol]).trim() : '';
+
     if (address || coordinates) {
       stops.push({
         trackingNumber,
@@ -233,6 +283,7 @@ export function buildStopsFromRows(rows, fields, mapping = {}) {
         coordinates, // [lng, lat]
         sequence: seq !== null ? seq : i + 1,
         status,
+        notes,
         rawRow: row
       });
     }

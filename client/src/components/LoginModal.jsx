@@ -2,9 +2,10 @@ import React, { useState } from 'react';
 import { LogIn, Key, Shield, Navigation, Server, AlertCircle } from 'lucide-react';
 import { getApiBase, setApiBase, setToken } from '../services/api';
 
-export default function LoginScreen({ onLoginSuccess }) {
+export default function LoginScreen({ onLoginSuccess, authNotice = '' }) {
   const [devEmail, setDevEmail] = useState('driver@aceddivision.com');
   const [manualToken, setManualToken] = useState('');
+  const [devError, setDevError] = useState('');
   const [activeTab, setActiveTab] = useState('google'); // 'google' | 'dev'
   const [showSettings, setShowSettings] = useState(false);
   const [customApi, setCustomApi] = useState(getApiBase());
@@ -28,6 +29,16 @@ export default function LoginScreen({ onLoginSuccess }) {
   };
 
   const handleDevLogin = () => {
+    setDevError('');
+    const trimmed = manualToken.trim();
+    const apiBase = getApiBase();
+    const isLocalServer = apiBase.includes('localhost') || apiBase.includes('127.0.0.1');
+
+    if (!trimmed && !isLocalServer) {
+      setDevError('Production server requires Google Sign-In or a valid signed JWT token.');
+      return;
+    }
+
     const header = btoa(JSON.stringify({ alg: "HS256", typ: "JWT" }));
     const payload = btoa(
       JSON.stringify({
@@ -38,7 +49,7 @@ export default function LoginScreen({ onLoginSuccess }) {
       })
     );
     const fakeDevToken = `${header}.${payload}.dev_signature_for_testing`;
-    setToken(manualToken.trim() || fakeDevToken);
+    setToken(trimmed || fakeDevToken);
     onLoginSuccess();
   };
 
@@ -91,6 +102,25 @@ export default function LoginScreen({ onLoginSuccess }) {
             ACED Division LLC • Driver Navigation Portal
           </p>
         </div>
+
+        {/* Session Expired Banner (if redirected from 401) */}
+        {authNotice && (
+          <div style={{
+            background: 'rgba(245, 158, 11, 0.14)',
+            border: '1px solid rgba(245, 158, 11, 0.45)',
+            borderRadius: '8px',
+            padding: '0.7rem 0.85rem',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '0.5rem',
+            marginBottom: '1rem',
+            fontSize: '0.82rem',
+            color: '#fbbf24'
+          }}>
+            <AlertCircle size={16} style={{ flexShrink: 0 }} />
+            <span>{authNotice}</span>
+          </div>
+        )}
 
         {/* Secure Access Notice */}
         <div style={{
@@ -214,6 +244,20 @@ export default function LoginScreen({ onLoginSuccess }) {
                 boxSizing: 'border-box'
               }}
             />
+
+            {devError && (
+              <div style={{
+                background: 'rgba(220, 38, 38, 0.15)',
+                border: '1px solid rgba(220, 38, 38, 0.4)',
+                borderRadius: '8px',
+                padding: '0.6rem 0.75rem',
+                color: '#f87171',
+                fontSize: '0.8rem',
+                marginBottom: '0.85rem'
+              }}>
+                {devError}
+              </div>
+            )}
 
             <button className="btn btn-success btn-block" onClick={handleDevLogin}>
               <Key size={18} />
