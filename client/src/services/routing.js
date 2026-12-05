@@ -317,8 +317,8 @@ export async function fetchValhallaDirectRoute(coords) {
   const combinedCoords = [];
   let totalDist = 0;
   let totalTime = 0;
-  let allChunksOk = true;
   let usedOsrmRescue = false;
+  let usedRawFallback = false;
 
   for (let c = 0; c < chunks.length; c++) {
     if (c > 0) {
@@ -359,9 +359,11 @@ export async function fetchValhallaDirectRoute(coords) {
       }
     }
 
+    // Guaranteed per-chunk fallback: if both Valhalla & OSRM fail/timeout for this slice,
+    // fall back to raw [lng, lat] coordinates for that segment so lines are never empty.
     if (!chunkCoords || chunkCoords.length < 2) {
-      allChunksOk = false;
-      break;
+      chunkCoords = slice.map((pt) => [Number(pt[0]), Number(pt[1])]);
+      usedRawFallback = true;
     }
 
     totalDist += chunkDist;
@@ -372,12 +374,14 @@ export async function fetchValhallaDirectRoute(coords) {
     }
   }
 
-  if (allChunksOk && combinedCoords.length >= 2) {
+  if (combinedCoords.length >= 2) {
     return {
       coordinates: combinedCoords,
       distanceMeters: totalDist,
       durationSeconds: totalTime,
-      provider: usedOsrmRescue ? 'valhalla+osrm-hybrid' : 'valhalla-paced'
+      provider: usedRawFallback
+        ? 'valhalla+raw-fallback'
+        : (usedOsrmRescue ? 'valhalla+osrm-hybrid' : 'valhalla-paced')
     };
   }
 

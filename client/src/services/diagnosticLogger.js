@@ -16,6 +16,7 @@ const MAX_LOG_ENTRIES = 500;
 let inMemoryLogs = [];
 let isInitialized = false;
 let lastFetchOutcome = 'none';
+let valhallaStatus = 'err';
 const subscribers = new Set();
 
 function formatTime(date = new Date()) {
@@ -203,12 +204,20 @@ export const diagnosticLogger = {
       inMemoryLogs.shift();
     }
 
-    // Update lastFetchOutcome for Debug HUD
+    // Update lastFetchOutcome & valhallaStatus for Debug HUD (only on routing endpoints)
     if (endpoint) {
       const epShort = endpoint.replace('/api/route', '');
       const statStr = status != null ? status : (level === 'error' ? 'fail' : 'ok');
       const noteStr = cacheHit ? 'cache-hit' : (isRoadSnapped ? 'snapped' : 'cache-miss');
       lastFetchOutcome = `${epShort} ${statStr} (${noteStr})`;
+
+      const isRoutingEp =
+        endpoint.includes('/api/route') ||
+        endpoint.includes('/sequence') ||
+        endpoint.includes('/active');
+      if (isRoutingEp) {
+        valhallaStatus = isRoadSnapped ? 'ok' : 'err';
+      }
     }
 
     // Persist asynchronously
@@ -259,6 +268,7 @@ export const diagnosticLogger = {
   async clearLogs() {
     inMemoryLogs = [];
     lastFetchOutcome = 'none';
+    valhallaStatus = 'err';
     try {
       const db = await openDB();
       if (db && db.objectStoreNames.contains(STORE_NAME)) {
@@ -278,6 +288,13 @@ export const diagnosticLogger = {
    */
   getLastFetchOutcome() {
     return lastFetchOutcome;
+  },
+
+  /**
+   * Returns 'ok' when the latest routing request yielded road-snapped geometry, or 'err' otherwise.
+   */
+  getValhallaStatus() {
+    return valhallaStatus;
   },
 
   /**

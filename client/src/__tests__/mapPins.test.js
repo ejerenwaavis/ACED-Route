@@ -594,7 +594,9 @@ assert('CSS has retired old DOM SVG route overlay', !cssContent.includes('.map-r
 
 // 5. MapView Architectural Verification
 const mapViewCode = fs.readFileSync(path.join(__dirname, '../components/MapView.jsx'), 'utf8');
-assert('MapView has removed recursive styledata listener', !mapViewCode.includes("map.on('styledata'"));
+assert('MapView guards styledata listener with isStyleLoaded and missing-source checks',
+  mapViewCode.includes("map.on('styledata'") && mapViewCode.includes('map.isStyleLoaded()')
+);
 assert('MapView has removed DOM SVG overlay references', !mapViewCode.includes('map-route-svg-overlay'));
 assert('MapView hooks one-shot map.on("style.load")', mapViewCode.includes("map.on('style.load'"));
 assert('MapView exports buildSequenceRouteGeoJSON', mapViewCode.includes('export function buildSequenceRouteGeoJSON'));
@@ -648,7 +650,9 @@ const seqDotsFC = testBuildSequenceDotTrail(sampleStopsForDots, false);
 assert('Sequence dot trail generates circle points across stops', seqDotsFC.features.length > 0);
 
 // 4. Debug HUD Format & SystemLogModal Clickable Access
-assert('MapView HUD string includes both lines, dots, and lastFetch', mapViewCode.includes('lines:{seq:${seqCoordsCount}, act:${actCoordsCount}} dots:{seq:${seqDotsCount}, act:${actDotsCount}} lastFetch:${diagnosticLogger.getLastFetchOutcome()}'));
+assert('MapView HUD string includes lines, dots, valhalla status, and lastFetch',
+  mapViewCode.includes('lines:{seq:${seqCoordsCount}, act:${actCoordsCount}} dots:{seq:${seqDotsCount}, act:${actDotsCount}} valhalla:${diagnosticLogger.getValhallaStatus()} lastFetch:${diagnosticLogger.getLastFetchOutcome()}')
+);
 assert('MapView debug HUD pill is clickable to open SystemLogModal', mapViewCode.includes('setShowLogsModal(true)'));
 assert('MapView renders SystemLogModal component', mapViewCode.includes('<SystemLogModal'));
 
@@ -747,9 +751,9 @@ const singleCoordSeqGJ = liveBuildSequenceRouteGeoJSON(ATL, [[-84.388, 33.749]],
 assert('buildSequenceRouteGeoJSON(stops, [<2 coords], true) returns 0 features', singleCoordSeqGJ.features.length === 0);
 
 const validSolvedSeqGJ = liveBuildSequenceRouteGeoJSON(ATL, [[-84.388, 33.749], [-84.389, 33.750]], true);
-assert('buildSequenceRouteGeoJSON keeps MultiPoint geometry for solved road-snapped coords',
+assert('buildSequenceRouteGeoJSON outputs LineString geometry for solved road-snapped coords',
   validSolvedSeqGJ.features.length === 1 &&
-  validSolvedSeqGJ.features[0].geometry.type === 'MultiPoint' &&
+  validSolvedSeqGJ.features[0].geometry.type === 'LineString' &&
   validSolvedSeqGJ.features[0].geometry.coordinates.length >= 2
 );
 
@@ -764,8 +768,8 @@ const roadVertices = [
 // Driver is 15m west of v2 (~3m north of road, well past v0 and v1, within 40m of road)
 const driverNearV2 = { longitude: -84.08016, latitude: 34.05002 };
 const trimmedActGJ = liveBuildActiveRouteGeoJSON(ATL, 0, roadVertices, driverNearV2, true);
-assert('buildActiveRouteGeoJSON returns 1 MultiPoint feature when on-route',
-  trimmedActGJ.features.length === 1 && trimmedActGJ.features[0].geometry.type === 'MultiPoint'
+assert('buildActiveRouteGeoJSON returns 1 LineString feature when on-route',
+  trimmedActGJ.features.length === 1 && trimmedActGJ.features[0].geometry.type === 'LineString'
 );
 const trimmedPts = trimmedActGJ.features[0].geometry.coordinates;
 assert('Trimmed active route starts at driver location when within 40m',
@@ -793,13 +797,14 @@ assert('Off-route (>40m) active route does NOT prepend driver location (no rubbe
   offRoutePts.every((pt) => Math.abs(pt[1] - 34.0500) < 1e-5)
 );
 
-// 3. MapView cleanup & MultiPoint circle preservation checks
+// 3. MapView cleanup & Android WebView solid line layer checks
 assert('MapView has removed test-triangle source and test-triangle-layer',
   !mapViewCode.includes('test-triangle') && !mapViewCode.includes('test-triangle-layer')
 );
-assert('MapView keeps sequence-route and active-route as circle layers',
-  /id:\s*'sequence-route',\s*type:\s*'circle'/.test(mapViewCode) &&
-  /id:\s*'active-route',\s*type:\s*'circle'/.test(mapViewCode)
+assert('MapView configures sequence-route and active-route as solid line layers without line-dasharray',
+  /id:\s*'sequence-route',\s*type:\s*'line'/.test(mapViewCode) &&
+  /id:\s*'active-route',\s*type:\s*'line'/.test(mapViewCode) &&
+  !mapViewCode.includes('line-dasharray')
 );
 
 // 4. Server Manifest schema, Polyline6 round-trip, stopSignature parity, and OSRM/pacing checks

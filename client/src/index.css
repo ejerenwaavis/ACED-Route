@@ -1287,17 +1287,22 @@ body {
    ───────────────────────────────────────────────────────────────────────────── */
 .map-debug-hud-pill {
   position: absolute;
-  top: 4.5rem;
+  top: calc(env(safe-area-inset-top, 0px) + 3.6rem);
   left: 0.75rem;
+  right: 4.25rem;
   z-index: 110;
   pointer-events: none;
-  max-width: 90vw;
+  max-width: calc(100vw - 5rem);
+  display: flex;
+  flex-wrap: wrap;
   transition: top 0.25s ease;
 }
 
 .maplibre-wrapper:not(.maplibre-fullscreen) .map-debug-hud-pill,
 .maplibre-container:not(.maplibre-fullscreen) .map-debug-hud-pill {
   top: 0.75rem;
+  right: auto;
+  max-width: calc(100% - 5rem);
 }
 
 .map-debug-hud-pill.map-debug-hud-navigating {
@@ -1306,20 +1311,20 @@ body {
 
 .map-debug-hud-pill span {
   display: inline-block;
-  font-size: 0.68rem;
+  font-size: 0.66rem;
+  line-height: 1.3;
   font-weight: 600;
   letter-spacing: 0.02em;
-  padding: 0.25rem 0.65rem;
+  padding: 0.28rem 0.6rem;
   background: rgba(15, 23, 42, 0.92);
   color: #38bdf8;
-  border-radius: 9999px;
+  border-radius: 10px;
   border: 1px solid rgba(56, 189, 248, 0.4);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
   backdrop-filter: blur(6px);
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  word-break: break-word;
 }
 
 /* ─────────────────────────────────────────────────────────────────────────────

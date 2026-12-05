@@ -116,14 +116,10 @@ function interpolateRouteCoordinates(coords, spacingMeters = 8) {
 }
 
 /**
- * Builds standard GeoJSON FeatureCollection connecting all manifest stops in sequence.
- * STRICT: Returns empty features when isRoadSnapped === false OR when solved sequenceCoords
- * are not yet available (no raw stop-to-stop straight stick lines).
+ * Builds standard GeoJSON FeatureCollection LineString connecting all manifest stops in sequence.
+ * STRICT: Returns empty features when solved sequenceCoords are not yet available (no raw stop-to-stop stick lines).
  */
 export function buildSequenceRouteGeoJSON(stopsList, sequenceCoords = null, isRoadSnapped = true) {
-  if (!isRoadSnapped) {
-    return { type: 'FeatureCollection', features: [] };
-  }
   if (!sequenceCoords || sequenceCoords.length < 2) {
     return { type: 'FeatureCollection', features: [] };
   }
@@ -133,15 +129,30 @@ export function buildSequenceRouteGeoJSON(stopsList, sequenceCoords = null, isRo
   if (sanitizedCoords.length < 2) {
     return { type: 'FeatureCollection', features: [] };
   }
-  const denseCoords = interpolateRouteCoordinates(sanitizedCoords, 8);
+  if (!isRoadSnapped && sanitizedCoords.length <= (stopsList?.length || 0)) {
+    // Allow fallback polyline only when it contains actual route geometry or explicit fallback segments
+    return {
+      type: 'FeatureCollection',
+      features: [
+        {
+          type: 'Feature',
+          geometry: {
+            type: 'LineString',
+            coordinates: sanitizedCoords
+          },
+          properties: {}
+        }
+      ]
+    };
+  }
   return {
     type: 'FeatureCollection',
     features: [
       {
         type: 'Feature',
         geometry: {
-          type: 'MultiPoint',
-          coordinates: denseCoords
+          type: 'LineString',
+          coordinates: sanitizedCoords
         },
         properties: {}
       }
@@ -262,7 +273,7 @@ export function buildActiveRouteGeoJSON(stopsList, activeIdx, activeRouteCoords,
         {
           type: 'Feature',
           geometry: {
-            type: 'MultiPoint',
+            type: 'LineString',
             coordinates: coords
           },
           properties: {}
@@ -483,7 +494,7 @@ export default function MapView({
       const actDotsCount = activeDotsGeoJSON.features?.length || 0;
 
       setDebugInfoRef.current(
-        `pins:true dom:${markersRef.current?.length || 0} stops:${curStops.length} lines:{seq:${seqCoordsCount}, act:${actCoordsCount}} dots:{seq:${seqDotsCount}, act:${actDotsCount}} lastFetch:${diagnosticLogger.getLastFetchOutcome()}`
+        `pins:true dom:${markersRef.current?.length || 0} stops:${curStops.length} lines:{seq:${seqCoordsCount}, act:${actCoordsCount}} dots:{seq:${seqDotsCount}, act:${actDotsCount}} valhalla:${diagnosticLogger.getValhallaStatus()} lastFetch:${diagnosticLogger.getLastFetchOutcome()}`
       );
     } catch (_) {}
   }, []);
@@ -522,12 +533,12 @@ export default function MapView({
         const seqRendered = rendered.filter(f => f.layer.id === 'sequence-route').length;
         const actRendered = rendered.filter(f => f.layer.id === 'active-route').length;
 
-        // 2. CHECK CIRCLE-COLOR SPECIFICALLY (MultiPoint circle route layers)
+        // 2. CHECK LINE-COLOR SPECIFICALLY
         let seqColor, actColor, seqCasingColor, actCasingColor;
-        try { seqColor = map.getPaintProperty('sequence-route', 'circle-color'); } catch (e) { seqColor = 'err'; }
-        try { actColor = map.getPaintProperty('active-route', 'circle-color'); } catch (e) { actColor = 'err'; }
-        try { seqCasingColor = map.getPaintProperty('sequence-route-casing', 'circle-color'); } catch (e) { seqCasingColor = 'err'; }
-        try { actCasingColor = map.getPaintProperty('active-route-casing', 'circle-color'); } catch (e) { actCasingColor = 'err'; }
+        try { seqColor = map.getPaintProperty('sequence-route', 'line-color'); } catch (e) { seqColor = 'err'; }
+        try { actColor = map.getPaintProperty('active-route', 'line-color'); } catch (e) { actColor = 'err'; }
+        try { seqCasingColor = map.getPaintProperty('sequence-route-casing', 'line-color'); } catch (e) { seqCasingColor = 'err'; }
+        try { actCasingColor = map.getPaintProperty('active-route-casing', 'line-color'); } catch (e) { actCasingColor = 'err'; }
 
         // 3. CHECK FOR A FILTER EXCLUDING EVERYTHING
         let seqFilter, actFilter;
@@ -663,7 +674,7 @@ export default function MapView({
   // Uses isolated try/catch blocks for each concern (sequence, active, puck, stops).
   // Ensures overlays are on top and sets mapLoaded to true.
   const setupLayers = useCallback((map) => {
-    if (!map || isSettingUpRef.current) return false;
+    if (!map || !map.isStyleLoaded() || isSettingUpRef.current) return false;
     isSettingUpRef.current = true;
 
     const dbg = setDebugInfoRef.current;
@@ -677,21 +688,21 @@ export default function MapView({
       const validCoordCount = curStops.map(getStopCoords).filter(Boolean).length;
       if (dbg) dbg(`setup… stops:${curStops.length} valid:${validCoordCount}`);
 
-      // A. Sequence Route Line -> Converted to dense MultiPoint circle layer to bypass GPU bugs
+      // A. Sequence Route Line (Solid WebGL line-cap/line-join, no dasharray, no invalid beforeId)
       try {
         safeAddSource(map, 'sequence-route-source', {
           type: 'geojson',
           data: buildSequenceRouteGeoJSON(curStops, sequenceRouteCoordsRef.current, isSequenceRoadSnappedRef.current)
         });
         safeAddLayer(map, {
-          id: 'sequence-route-casing', type: 'circle', source: 'sequence-route-source',
-          layout: { 'visibility': 'visible' },
-          paint: { 'circle-color': '#0f172a', 'circle-radius': 5, 'circle-pitch-alignment': 'map' }
+          id: 'sequence-route-casing', type: 'line', source: 'sequence-route-source',
+          layout: { 'visibility': 'visible', 'line-cap': 'round', 'line-join': 'round' },
+          paint: { 'line-color': '#0f172a', 'line-width': 8 }
         });
         safeAddLayer(map, {
-          id: 'sequence-route', type: 'circle', source: 'sequence-route-source',
-          layout: { 'visibility': 'visible' },
-          paint: { 'circle-color': '#2676D9', 'circle-radius': 3, 'circle-pitch-alignment': 'map' }
+          id: 'sequence-route', type: 'line', source: 'sequence-route-source',
+          layout: { 'visibility': 'visible', 'line-cap': 'round', 'line-join': 'round' },
+          paint: { 'line-color': '#2676D9', 'line-width': 5 }
         });
 
         safeAddSource(map, 'sequence-dots-source', {
@@ -706,21 +717,21 @@ export default function MapView({
         diagnosticLogger.logRenderError('setup:sequence', seqErr);
       }
 
-      // B. Active Target Leg Line -> Converted to dense MultiPoint circle layer
+      // B. Active Target Leg Line (Solid WebGL line-cap/line-join, no dasharray, no invalid beforeId)
       try {
         safeAddSource(map, 'active-route-source', {
           type: 'geojson',
           data: buildActiveRouteGeoJSON(curStops, curActiveIdx, curRouteCoords, curDriverLoc, isActiveRoadSnappedRef.current)
         });
         safeAddLayer(map, {
-          id: 'active-route-casing', type: 'circle', source: 'active-route-source',
-          layout: { 'visibility': 'visible' },
-          paint: { 'circle-color': '#064e3b', 'circle-radius': 6, 'circle-pitch-alignment': 'map' }
+          id: 'active-route-casing', type: 'line', source: 'active-route-source',
+          layout: { 'visibility': 'visible', 'line-cap': 'round', 'line-join': 'round' },
+          paint: { 'line-color': '#064e3b', 'line-width': 8 }
         });
         safeAddLayer(map, {
-          id: 'active-route', type: 'circle', source: 'active-route-source',
-          layout: { 'visibility': 'visible' },
-          paint: { 'circle-color': '#22c55e', 'circle-radius': 4, 'circle-pitch-alignment': 'map' }
+          id: 'active-route', type: 'line', source: 'active-route-source',
+          layout: { 'visibility': 'visible', 'line-cap': 'round', 'line-join': 'round' },
+          paint: { 'line-color': '#22c55e', 'line-width': 5 }
         });
 
         const activeTargetStop = curStops && curStops[curActiveIdx];
@@ -924,9 +935,22 @@ export default function MapView({
       }
     });
 
-    // One-shot style.load fires on style reloads or theme swaps
+    // Re-register sources/layers on style.load AND guarded styledata if style reloads
     map.on('style.load', () => {
       setupLayers(map);
+    });
+
+    map.on('styledata', () => {
+      if (!map.isStyleLoaded()) return;
+      if (
+        !map.getSource('sequence-route-source') ||
+        !map.getLayer('sequence-route') ||
+        !map.getSource('active-route-source') ||
+        !map.getLayer('active-route') ||
+        !map.getSource('stops-source')
+      ) {
+        setupLayers(map);
+      }
     });
 
     // DEFINITIVE FALLBACK: idle fires after all tiles are loaded and the map is fully
@@ -1104,15 +1128,15 @@ export default function MapView({
       console.error(diag3);
       diagnosticLogger.logRoutingEvent({ endpoint: 'DIAG-3', status: seqCoordCount > 0 ? 'SUCCESS' : 'WARN', level: seqCoordCount > 0 ? 'info' : 'warn', summary: diag3 });
 
-      // DIAG-4: Paint/visibility (circle properties for MultiPoint route layers)
+      // DIAG-4: Paint/visibility (solid line layers)
       try {
         const seqVis = seqLayerExists ? map.getLayoutProperty('sequence-route', 'visibility') : 'LAYER_MISSING';
-        const seqOpacity = seqLayerExists ? map.getPaintProperty('sequence-route', 'circle-opacity') : 'LAYER_MISSING';
-        const seqRadius = seqLayerExists ? map.getPaintProperty('sequence-route', 'circle-radius') : 'LAYER_MISSING';
+        const seqOpacity = seqLayerExists ? map.getPaintProperty('sequence-route', 'line-opacity') : 'LAYER_MISSING';
+        const seqWidth = seqLayerExists ? map.getPaintProperty('sequence-route', 'line-width') : 'LAYER_MISSING';
         const actVis = actLayerExists ? map.getLayoutProperty('active-route', 'visibility') : 'LAYER_MISSING';
-        const actOpacity = actLayerExists ? map.getPaintProperty('active-route', 'circle-opacity') : 'LAYER_MISSING';
-        const actRadius = actLayerExists ? map.getPaintProperty('active-route', 'circle-radius') : 'LAYER_MISSING';
-        const diag4 = `[DIAG-4] seq-route: vis=${seqVis} op=${seqOpacity} r=${seqRadius} | act-route: vis=${actVis} op=${actOpacity} r=${actRadius}`;
+        const actOpacity = actLayerExists ? map.getPaintProperty('active-route', 'line-opacity') : 'LAYER_MISSING';
+        const actWidth = actLayerExists ? map.getPaintProperty('active-route', 'line-width') : 'LAYER_MISSING';
+        const diag4 = `[DIAG-4] seq-route: vis=${seqVis} op=${seqOpacity} w=${seqWidth} | act-route: vis=${actVis} op=${actOpacity} w=${actWidth}`;
         console.error(diag4);
         const layersOk = seqVis !== 'LAYER_MISSING' && actVis !== 'LAYER_MISSING';
         diagnosticLogger.logRoutingEvent({ endpoint: 'DIAG-4', status: layersOk ? 'SUCCESS' : 'WARN', level: layersOk ? 'info' : 'warn', summary: diag4 });
@@ -1198,12 +1222,13 @@ export default function MapView({
       diagnosticLogger.logRenderError('active-dots', actDotsErr);
     }
 
-    // 5. Force explicit visibility on all line layers to bypass potential WebView rendering bugs
+    // 5. Force explicit visibility on all line layers & keep overlays above basemap
     try {
-      if (seqLayerExists) map.setLayoutProperty('sequence-route', 'visibility', 'visible');
+      if (map.getLayer('sequence-route')) map.setLayoutProperty('sequence-route', 'visibility', 'visible');
       if (map.getLayer('sequence-route-casing')) map.setLayoutProperty('sequence-route-casing', 'visibility', 'visible');
-      if (actLayerExists) map.setLayoutProperty('active-route', 'visibility', 'visible');
+      if (map.getLayer('active-route')) map.setLayoutProperty('active-route', 'visibility', 'visible');
       if (map.getLayer('active-route-casing')) map.setLayoutProperty('active-route-casing', 'visibility', 'visible');
+      ensureOverlaysOnTop(map);
     } catch (_) {}
 
     // 6. Force WebGL redraw — ensures line geometry is flushed to the GPU after setData
@@ -1564,15 +1589,14 @@ export default function MapView({
         <div
           className={`map-debug-hud-pill ${isNavigating ? 'map-debug-hud-navigating' : ''}`}
           onClick={() => setIsHudExpanded(!isHudExpanded)}
-          style={{ 
-            cursor: 'pointer', 
+          style={{
+            cursor: 'pointer',
             pointerEvents: 'auto',
-            whiteSpace: isHudExpanded ? 'pre-wrap' : 'nowrap',
-            wordBreak: isHudExpanded ? 'break-all' : 'normal',
-            maxWidth: isHudExpanded ? '85vw' : '220px',
-            overflow: 'hidden',
-            textOverflow: isHudExpanded ? 'clip' : 'ellipsis',
+            whiteSpace: 'normal',
+            wordBreak: 'break-word',
+            maxWidth: isHudExpanded ? '92vw' : 'calc(100vw - 5rem)',
             display: 'flex',
+            flexWrap: 'wrap',
             flexDirection: 'column',
             alignItems: 'flex-start',
             gap: '0.25rem'

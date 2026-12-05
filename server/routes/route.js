@@ -362,8 +362,8 @@ async function solveSequenceGeometry(rawStops, costing = 'auto') {
       const combinedCoords = [];
       let totalDistanceMeters = 0;
       let totalDurationSeconds = 0;
-      let allChunksSucceeded = true;
       let usedOsrmRescue = false;
+      let usedRawFallback = false;
 
       for (let c = 0; c < chunks.length; c++) {
         if (c > 0) {
@@ -385,10 +385,15 @@ async function solveSequenceGeometry(rawStops, costing = 'auto') {
         let chunkDur = 0;
 
         if (vChunk?.trip?.legs?.length) {
-          chunkCoords = decodeValhallaTripCoords(vChunk.trip);
-          chunkDist = Math.round((vChunk.trip.summary?.length || 0) * 1000);
-          chunkDur = Math.round(vChunk.trip.summary?.time || 0);
-        } else {
+          const pts = decodeValhallaTripCoords(vChunk.trip);
+          if (pts.length >= 2) {
+            chunkCoords = pts;
+            chunkDist = Math.round((vChunk.trip.summary?.length || 0) * 1000);
+            chunkDur = Math.round(vChunk.trip.summary?.time || 0);
+          }
+        }
+
+        if (!chunkCoords) {
           // Per-chunk OSRM rescue so one failed Valhalla chunk never discards the whole sequence
           const osrmChunk = await fetchOsrmRoute(slice, { includeSteps: false });
           if (osrmChunk?.coordinates?.length >= 2) {
@@ -399,9 +404,11 @@ async function solveSequenceGeometry(rawStops, costing = 'auto') {
           }
         }
 
+        // Guaranteed per-chunk fallback: if both Valhalla & OSRM fail/timeout for this slice,
+        // preserve the raw [lng, lat] coordinates for this segment so lines are never empty.
         if (!chunkCoords || chunkCoords.length < 2) {
-          allChunksSucceeded = false;
-          break;
+          chunkCoords = slice.map((pt) => [Number(pt[0]), Number(pt[1])]);
+          usedRawFallback = true;
         }
 
         totalDistanceMeters += chunkDist;
@@ -412,12 +419,14 @@ async function solveSequenceGeometry(rawStops, costing = 'auto') {
         }
       }
 
-      if (allChunksSucceeded && combinedCoords.length >= 2) {
+      if (combinedCoords.length >= 2) {
         return {
           coordinates: combinedCoords,
           distanceMeters: totalDistanceMeters,
           durationSeconds: totalDurationSeconds,
-          provider: usedOsrmRescue ? 'valhalla+osrm-hybrid' : 'valhalla-paced'
+          provider: usedRawFallback
+            ? 'valhalla+raw-fallback'
+            : (usedOsrmRescue ? 'valhalla+osrm-hybrid' : 'valhalla-paced')
         };
       }
     } else {
